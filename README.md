@@ -9,14 +9,14 @@ Update or repair Zenless Zone Zero on Linux without downloading the whole game a
 
 ## Download
 
-Each release has a ready-made build for x86_64 and aarch64 Linux. Download the archive for your machine, check it against `SHA256SUMS`, and unpack it:
+Each release has ready-made builds for x86_64 and aarch64 Linux. The plain `linux-x86_64` and `linux-aarch64` archives run on any distribution; the `-glibc` ones need glibc 2.38 or newer. Download the archive for your machine, check it against `SHA256SUMS`, and unpack it:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-tar xf zenless-updater-*-x86_64-unknown-linux-musl.tar.gz
+tar xf zenless-updater-*-linux-x86_64.tar.gz
 ```
 
-The `zenless-updater` program inside works on any Linux distribution. Run it in place of `./target/release/zenless-updater` in the commands below.
+Run the `zenless-updater` program inside in place of `./target/release/zenless-updater` in the commands below.
 
 ## Build
 
