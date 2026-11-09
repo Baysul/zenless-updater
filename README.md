@@ -9,14 +9,13 @@ Update or repair Zenless Zone Zero on Linux without downloading the whole game a
 
 ## Download
 
-Each release has ready-made builds for x86_64 and aarch64 Linux. The plain `linux-x86_64` and `linux-aarch64` archives run on any distribution; the `-glibc` ones need glibc 2.38 or newer. Download the archive for your machine, check it against `SHA256SUMS`, and unpack it:
+Download `zenless-updater-…-linux-x86_64.tar.gz` from the latest release (or `linux-aarch64` on ARM) and unpack it:
 
 ```sh
-sha256sum --check --ignore-missing SHA256SUMS
 tar xf zenless-updater-*-linux-x86_64.tar.gz
 ```
 
-Run the `zenless-updater` program inside in place of `./target/release/zenless-updater` in the commands below.
+Use the `zenless-updater` program inside wherever the commands below say `./target/release/zenless-updater`.
 
 ## Build
 
@@ -49,6 +48,16 @@ To fix missing or damaged files without moving to a newer game version:
 ```sh
 ./target/release/zenless-updater repair
 ```
+
+### Add a voice language
+
+The updater keeps the voice languages you already have installed. To add another one, list every language you want to keep with `--voice`, separated by commas. A language you leave out won't be updated that run. For example, to keep English and add Japanese:
+
+```sh
+./target/release/zenless-updater --voice en-us,ja-jp update
+```
+
+The languages are `en-us` (English), `ja-jp` (Japanese), `ko-kr` (Korean) and `zh-cn` (Chinese). Once a language is installed, it's detected automatically, so later updates don't need `--voice`.
 
 ## Use a different game folder
 
