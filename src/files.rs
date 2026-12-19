@@ -63,9 +63,7 @@ pub fn open_stage(path: &Path) -> Result<(File, bool)> {
 /// all other errors abort, including a failed reset after a speculative clone.
 #[cfg(target_os = "linux")]
 pub fn try_reflink(source: &File, stage: &File) -> Result<bool> {
-    use std::{io, os::fd::AsRawFd, sync::Once};
-
-    static NOTICE: Once = Once::new();
+    use std::{io, os::fd::AsRawFd};
 
     cancelled()?;
     let source_meta = source.metadata()?;
@@ -97,8 +95,8 @@ pub fn try_reflink(source: &File, stage: &File) -> Result<bool> {
     stage
         .set_len(0)
         .context("Resetting unsupported reflink stage")?;
-    NOTICE.call_once(|| {
-        eprintln!(
+    crate::context::RunContext::current().reflink_notice.call_once(|| {
+        notice!(
             "Reflink unavailable ({error}); using verified copies. Further fallback notices are suppressed."
         );
     });

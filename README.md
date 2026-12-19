@@ -43,7 +43,7 @@ Download and install the update:
 
 The updater shows a summary and asks for confirmation before making changes. If interrupted, run the same command again to resume.
 
-To fix missing or damaged files without moving to a newer game version:
+To restore missing files, resource groups, or damaged launcher metadata, use `repair`. Like `update`, it targets the latest release and can upgrade an older installation.
 
 ```sh
 ./target/release/zenless-updater repair
@@ -82,3 +82,9 @@ For all available options:
 ```sh
 ./target/release/zenless-updater --help
 ```
+
+## Use from Rust
+
+The package also exports a blocking `zenless_updater` library. In a GUI, call `run` on a worker thread. Pass it options, a `Cancellation` handle, a progress callback, and a confirmation callback. `Options::new(Mode::Check, game_dir)` uses the CLI defaults with terminal output disabled. Progress reports the current phase (fetching, checking, or applying). A clone of the handle can cancel that invocation. An HTTP request already in progress may take until its timeout to finish.
+
+Check never prompts. When Update or Repair finds work to do, the confirmation callback receives a `&Report` before any changes are applied. Return `Ok(false)` to decline, including when a user dismisses a prompt or the UI disconnects. A check, decline, or no-op leaves game files and updater state untouched. The library uses the same official endpoints, integrity checks, lock, and game-closed guard as the CLI.

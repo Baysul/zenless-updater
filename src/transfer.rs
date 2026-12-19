@@ -189,7 +189,8 @@ pub fn stream(
         empty_tx.send(vec![0u8; CHUNK_BUFFER])?;
     }
     thread::scope(|scope| {
-        let network = scope.spawn(move || pump(response, &filled_tx, &empty_rx));
+        let context = crate::context::RunContext::current();
+        let network = scope.spawn(move || context.enter(|| pump(response, &filled_tx, &empty_rx)));
         let result = (|| -> Result<()> {
             let reader = ChannelReader {
                 filled: filled_rx,

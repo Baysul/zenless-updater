@@ -1,0 +1,505 @@
+//! Blocking client for checking, updating and repairing an existing Global installation.
+//! Run it on a background thread in graphical applications. The caller owns its
+//! cancellation handle and decides whether to approve the exact displayed plan.
+macro_rules! notice {
+    ($($arg:tt)*) => {
+        crate::context::terminal_notice(format_args!($($arg)*))
+    };
+}
+
+mod api;
+mod context;
+mod files;
+mod installed;
+mod manifest;
+#[cfg(test)]
+mod tests;
+mod transfer;
+mod updater;
+
+use anyhow::{Context, Result, bail, ensure};
+pub use context::Cancellation;
+use context::{RunContext, cancelled};
+use serde::Serialize;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+pub use updater::{Change, Group};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Check,
+    Update,
+    Repair,
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub mode: Mode,
+    pub game_dir: Option<PathBuf>,
+    pub jobs: u8,
+    pub full: bool,
+    pub voice: Vec<String>,
+    /// Opt in to terminal progress bars and nonfatal diagnostics. Off by default.
+    pub terminal_progress: bool,
+}
+
+impl Options {
+    #[must_use]
+    pub fn new(mode: Mode, game_dir: Option<PathBuf>) -> Self {
+        Self {
+            mode,
+            game_dir,
+            jobs: 4,
+            full: false,
+            voice: Vec::new(),
+            terminal_progress: false,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=32).contains(&self.jobs),
+            "jobs must be between 1 and 32"
+        );
+        ensure!(
+            self.voice
+                .iter()
+                .all(|v| matches!(v.as_str(), "en-us" | "ja-jp" | "ko-kr" | "zh-cn")),
+            "Unsupported voice language"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Progress {
+    Fetching,
+    Checking {
+        installed_version: Option<String>,
+        latest_version: String,
+        selected_manifests: usize,
+        voice_packs: Vec<String>,
+    },
+    Applying,
+}
+
+#[derive(Clone, Debug)]
+pub enum Outcome {
+    Checked(Report),
+    Applied(Report),
+    Unchanged(Report),
+    Declined(Report),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Report {
+    pub game_dir: PathBuf,
+    pub installed_version: Option<String>,
+    pub latest_version: String,
+    pub needs_update: bool,
+    pub metadata_problems: Vec<String>,
+    pub restored_groups: Vec<Group>,
+    pub selected_manifests: usize,
+    pub voice_packs: Vec<String>,
+    pub files_checked: usize,
+    pub missing_files: usize,
+    pub changed_files: usize,
+    pub download_bytes: u64,
+    pub staging_bytes: u64,
+    pub selected_install_bytes: u64,
+    pub changes: Vec<Change>,
+}
+
+/// Check or maintain the selected installation. Check, decline and unchanged
+/// outcomes never write files. Confirmation and progress run on the caller thread.
+/// Cancellation is cooperative and cannot interrupt an in-flight blocking HTTP request.
+///
+/// # Errors
+/// Returns validation, network, integrity, cancellation, locking, or callback errors.
+pub fn run(
+    options: Options,
+    cancel: Cancellation,
+    on_progress: impl FnMut(Progress),
+    confirm: impl FnMut(&Report) -> Result<bool>,
+) -> Result<Outcome> {
+    options.validate()?;
+    let context = RunContext::new(cancel, options.terminal_progress);
+    let workers = rayon::ThreadPoolBuilder::new().num_threads(usize::from(options.jobs));
+    context.enter(|| {
+        cancelled()?;
+        workers.build_scoped(
+            |worker| context.enter(|| worker.run()),
+            |pool| perform(options, pool, on_progress, confirm),
+        )?
+    })
+}
+
+fn perform(
+    mut options: Options,
+    pool: &rayon::ThreadPool,
+    mut progress: impl FnMut(Progress),
+    mut confirm: impl FnMut(&Report) -> Result<bool>,
+) -> Result<Outcome> {
+    let repair = options.mode == Mode::Repair;
+    let modifies = options.mode != Mode::Check;
+    let root = game_directory(options.game_dir.take())?;
+    let reservation = if modifies {
+        ensure_game_closed()?;
+        updater::existing_lock(&root)?
+    } else {
+        None
+    };
+    let local = inspect_installation(&root, options.mode == Mode::Update)?;
+    if repair {
+        ensure!(
+            local.global_evidence,
+            "Cannot confirm a Global Windows installation: config.ini and version_info are both missing; restore at least one of them"
+        );
+    }
+
+    progress(Progress::Fetching);
+    cancelled()?;
+    let api = api::Api::new()?;
+    let (branch, build) = api.latest()?;
+    let (packages, entries, restored_groups) = load_entries(
+        pool,
+        &api,
+        &root,
+        build,
+        &branch.categories,
+        &options,
+        repair,
+    )?;
+    let installed = load_installed(
+        pool,
+        &api,
+        &root,
+        &branch,
+        &packages,
+        local.version.as_deref(),
+    )?;
+    let voice_packs: Vec<_> = selected_voices(&packages)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    progress(Progress::Checking {
+        installed_version: local.version.clone(),
+        latest_version: branch.tag.clone(),
+        selected_manifests: packages.len(),
+        voice_packs: voice_packs.clone(),
+    });
+    cancelled()?;
+    let mut plan = pool.install(|| {
+        updater::scan(
+            &root,
+            entries,
+            installed.as_ref().map(|s| s.assets.as_slice()),
+            !options.terminal_progress,
+        )
+    })?;
+    let needs_update = local.version.as_deref() != Some(branch.tag.as_str())
+        || !plan.changed.is_empty()
+        || !local.problems.is_empty();
+    let report = Report {
+        game_dir: root.clone(),
+        installed_version: local.version,
+        latest_version: branch.tag.clone(),
+        needs_update,
+        metadata_problems: local.problems,
+        restored_groups,
+        selected_manifests: packages.len(),
+        voice_packs,
+        files_checked: plan.entries.len(),
+        missing_files: plan.changes.iter().filter(|c| c.missing).count(),
+        changed_files: plan.changes.iter().filter(|c| !c.missing).count(),
+        download_bytes: plan.download_bytes,
+        staging_bytes: plan.stage_bytes,
+        selected_install_bytes: plan.total_bytes,
+        changes: std::mem::take(&mut plan.changes),
+    };
+    finish(options.mode, report, &mut confirm, || {
+        ensure_game_closed()?;
+        let _lock = updater::lock_for_apply(&root, reservation)?;
+        progress(Progress::Applying);
+        cancelled()?;
+        ensure_game_closed()?;
+        if let Some(previous) = &installed {
+            installed::remember(&root, previous);
+        }
+        pool.install(|| {
+            updater::apply(&api, &root, &plan, &branch.tag, !options.terminal_progress)
+        })?;
+        installed::remember(
+            &root,
+            &installed::Snapshot::new(&branch.tag, &packages, &plan.entries),
+        );
+        Ok(())
+    })
+}
+
+fn finish(
+    mode: Mode,
+    report: Report,
+    mut confirm: impl FnMut(&Report) -> Result<bool>,
+    apply: impl FnOnce() -> Result<()>,
+) -> Result<Outcome> {
+    cancelled()?;
+    if mode == Mode::Check {
+        return Ok(Outcome::Checked(report));
+    }
+    if !report.needs_update {
+        return Ok(Outcome::Unchanged(report));
+    }
+    if !confirm(&report)? {
+        return Ok(Outcome::Declined(report));
+    }
+    cancelled()?;
+    apply()?;
+    Ok(Outcome::Applied(report))
+}
+
+fn selected_voices(packages: &[manifest::Package]) -> Vec<&str> {
+    packages
+        .iter()
+        .filter(|p| ["en-us", "ja-jp", "ko-kr", "zh-cn"].contains(&p.matching_field.as_str()))
+        .map(|p| p.matching_field.as_str())
+        .collect()
+}
+
+/// Optional old layouts only identify candidate offsets. Scan and apply still hash
+/// the local bytes, and expired/unavailable official releases do not block updates.
+fn load_installed(
+    pool: &rayon::ThreadPool,
+    api: &api::Api,
+    root: &Path,
+    branch: &manifest::Branch,
+    packages: &[manifest::Package],
+    version: Option<&str>,
+) -> Result<Option<installed::Snapshot>> {
+    let Some(version) = version else {
+        return Ok(None);
+    };
+    match installed::load(root, version) {
+        Ok(Some(snapshot)) => return Ok(Some(snapshot)),
+        Ok(None) => (),
+        Err(error) => notice!("warning: ignoring installed manifest cache: {error:#}"),
+    }
+    if version == branch.tag {
+        return Ok(None);
+    }
+    let fetched = (|| -> Result<installed::Snapshot> {
+        let old = api.build_at(branch, version)?;
+        let packages: Vec<_> = old
+            .manifests
+            .into_iter()
+            .filter(|old| {
+                packages
+                    .iter()
+                    .any(|new| new.matching_field == old.matching_field)
+            })
+            .collect();
+        let entries = pool.install(|| api.entries(&packages))?;
+        Ok(installed::Snapshot::new(version, &packages, &entries))
+    })();
+    match fetched {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(error) => {
+            crate::cancelled()?;
+            notice!(
+                "warning: installed-release layout unavailable; using target-offset reuse: {error:#}"
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn load_entries(
+    pool: &rayon::ThreadPool,
+    api: &api::Api,
+    root: &Path,
+    build: api::Build,
+    categories: &[manifest::Category],
+    args: &Options,
+    repair: bool,
+) -> Result<(
+    Vec<manifest::Package>,
+    Vec<manifest::Entry>,
+    Vec<updater::Group>,
+)> {
+    if repair {
+        let recorded = updater::recorded_files(root)?;
+        let manifests = pool.install(|| api.grouped_entries(&build.manifests))?;
+        let selection = pool.install(|| {
+            updater::select_repair(
+                root,
+                manifests,
+                categories,
+                args.full,
+                &args.voice,
+                recorded.as_ref(),
+            )
+        })?;
+        Ok((selection.packages, selection.entries, selection.restored))
+    } else {
+        let packages =
+            updater::select_packages(root, build.manifests, categories, args.full, &args.voice)?;
+        let entries = pool.install(|| api.entries(&packages))?;
+        Ok((packages, entries, Vec::new()))
+    }
+}
+
+fn game_directory(directory: Option<PathBuf>) -> Result<PathBuf> {
+    let directory = match directory {
+        Some(path) => path,
+        None => {
+            PathBuf::from(std::env::var_os("HOME").context("HOME is not set; pass --game-dir")?)
+                .join("Games/Zenless")
+        }
+    };
+    fs::canonicalize(&directory)
+        .with_context(|| format!("Opening game directory {}", directory.display()))
+}
+
+struct LocalState {
+    version: Option<String>,
+    problems: Vec<String>,
+    global_evidence: bool,
+}
+
+// `strict` keeps the historical update preconditions. Repair inspects the same files
+// without failing on damage, because rebuilding that metadata is part of its job.
+fn inspect_installation(root: &Path, strict: bool) -> Result<LocalState> {
+    let exe = files::metadata(&files::game_path(root, "ZenlessZoneZero.exe")?)?.is_some();
+    ensure!(
+        exe || (!strict && looks_like_installation(root)?),
+        "Not an existing ZZZ installation: {}",
+        root.display()
+    );
+    let mut problems = Vec::new();
+    if !exe {
+        problems.push("ZenlessZoneZero.exe is missing".to_owned());
+    }
+    let config = read_text(&files::game_path(root, "config.ini")?)?;
+    let version_file = read_text(&files::game_path(root, "version_info")?)?;
+    let mut version = None;
+    let mut global_evidence = false;
+    let mut config_global = false;
+    if let Some(config) = &config {
+        global_evidence = config
+            .lines()
+            .any(|line| line.trim().eq_ignore_ascii_case("[General]"));
+        match (
+            config_value(config, "channel"),
+            config_value(config, "sub_channel"),
+        ) {
+            (Some("1"), Some("0") | None) => config_global = true,
+            (Some(_), _) => bail!(
+                "Only the official Global channel (1/0) is supported; refusing to mix game distributions"
+            ),
+            (None, _) if strict => {
+                bail!("config.ini has no [General] channel; run repair to rebuild it")
+            }
+            (None, _) => problems.push("config.ini has no [General] channel".to_owned()),
+        }
+        match config_value(config, "game_version") {
+            Some(value) => version = Some(value.to_owned()),
+            None if strict => {
+                bail!("config.ini has no [General] game_version; run repair to rebuild it")
+            }
+            None => problems.push("config.ini has no [General] game_version".to_owned()),
+        }
+    } else if strict {
+        bail!("config.ini is missing; run repair to rebuild it");
+    } else {
+        problems.push("config.ini is missing".to_owned());
+    }
+    match version_file.as_deref() {
+        Some(text) if text.starts_with("OSPRODWin") => {
+            global_evidence = true;
+            if version.is_none() {
+                let tag = text.trim_start_matches("OSPRODWin").trim();
+                if !tag.is_empty() {
+                    version = Some(tag.to_owned());
+                }
+            }
+        }
+        Some(_) => {
+            ensure!(
+                config_global,
+                "Only Global Windows game files are supported"
+            );
+            problems.push("version_info is damaged".to_owned());
+        }
+        None if strict => {}
+        None => problems.push("version_info is missing".to_owned()),
+    }
+    if !strict && files::metadata(&files::game_path(root, "pkg_version")?)?.is_none() {
+        problems.push("pkg_version is missing".to_owned());
+    }
+    Ok(LocalState {
+        version,
+        problems,
+        global_evidence,
+    })
+}
+
+fn looks_like_installation(root: &Path) -> Result<bool> {
+    for name in [
+        "version_info",
+        "pkg_version",
+        "config.ini",
+        "file_category_launcher",
+    ] {
+        if files::metadata(&files::game_path(root, name)?)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(files::game_path(root, "ZenlessZoneZero_Data")?.is_dir())
+}
+
+fn read_text(path: &Path) -> Result<Option<String>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
+    }
+}
+
+fn config_value<'a>(config: &'a str, key: &str) -> Option<&'a str> {
+    let mut general = false;
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') {
+            general = line.eq_ignore_ascii_case("[General]");
+        }
+        if general
+            && let Some((name, value)) = line.split_once('=')
+            && name.trim().eq_ignore_ascii_case(key)
+        {
+            return Some(value.trim());
+        }
+    }
+    None
+}
+
+fn ensure_game_closed() -> Result<()> {
+    for process in fs::read_dir("/proc")? {
+        let process = process?;
+        if !process
+            .file_name()
+            .to_string_lossy()
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        if let Ok(name) = fs::read_to_string(process.path().join("comm")) {
+            ensure!(
+                !name.to_ascii_lowercase().starts_with("zenlesszonezero"),
+                "Close Zenless Zone Zero before changing game files"
+            );
+        }
+    }
+    Ok(())
+}

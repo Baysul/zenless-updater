@@ -116,7 +116,7 @@ fn audio_files_present(root: &Path, code: &str) -> Result<bool> {
     Ok(false)
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Group {
     pub name: String,
     pub files: usize,
@@ -302,7 +302,7 @@ pub fn select_repair(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Change {
     pub path: String,
     pub missing: bool,
@@ -475,21 +475,39 @@ pub fn scan(
     })
 }
 
-// Lock only on an explicit update. `check` never creates files in the game directory.
-pub fn lock(root: &Path) -> Result<File> {
-    let directory = safe_path(root, Path::new(STATE))?;
-    fs::create_dir_all(directory)?;
+// Hold the persistent, original updater lock across planning when it exists.
+// On first use, defer even creating the state directory until confirmation.
+pub(crate) fn existing_lock(root: &Path) -> Result<Option<File>> {
     let path = safe_path(root, &PathBuf::from(STATE).join("lock"))?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    if metadata(&path)?.is_none() {
+        return Ok(None);
+    }
+    // Some filesystems require write access for an exclusive lock.
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
     file.try_lock()
         .context("Another updater holds the game-directory lock")?;
-    let stage = safe_path(root, &PathBuf::from(STATE).join("staging"))?;
-    fs::create_dir_all(stage)?;
+    Ok(Some(file))
+}
+
+pub(crate) fn lock_for_apply(root: &Path, existing: Option<File>) -> Result<File> {
+    let file = if let Some(file) = existing {
+        file
+    } else {
+        fs::create_dir_all(safe_path(root, Path::new(STATE))?)?;
+        let path = safe_path(root, &PathBuf::from(STATE).join("lock"))?;
+        // If any cooperating updater ran since our scan, its lock file now
+        // exists. Never apply the older plan; a fresh run will take that lock.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .context("Could not reserve new updater lock; rerun to check the current plan")?;
+        file.try_lock()
+            .context("Another updater holds the game-directory lock")?;
+        file
+    };
+    fs::create_dir_all(safe_path(root, &PathBuf::from(STATE).join("staging"))?)?;
     Ok(file)
 }
 

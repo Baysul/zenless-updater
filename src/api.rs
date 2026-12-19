@@ -60,6 +60,7 @@ impl Api {
     }
 
     fn json<T: DeserializeOwned>(&self, url: &str, query: &[(&str, &str)]) -> Result<T> {
+        cancelled()?;
         let response = self
             .client
             .get(url)
@@ -322,4 +323,23 @@ pub fn verify_hash(bytes: &[u8], expected: &str) -> Result<()> {
         "MD5 mismatch"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cancellation, context::RunContext};
+
+    #[test]
+    fn cancellation_stops_the_next_metadata_request() {
+        let api = Api::new().unwrap();
+        let cancel = Cancellation::default();
+        let context = RunContext::new(cancel.clone(), false);
+        context.enter(|| {
+            cancel.cancel();
+            // An invalid URL keeps this test offline even if the guard regresses.
+            let error = api.json::<()>("invalid URL", &[]).unwrap_err();
+            assert!(error.to_string().contains("Interrupted"), "{error:#}");
+        });
+    }
 }

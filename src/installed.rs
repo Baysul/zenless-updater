@@ -133,6 +133,6 @@ pub fn save(root: &Path, snapshot: &Snapshot) -> Result<()> {
 
 pub fn remember(root: &Path, snapshot: &Snapshot) {
     if let Err(error) = save(root, snapshot) {
-        eprintln!("warning: could not cache installed chunk layout: {error:#}");
+        notice!("warning: could not cache installed chunk layout: {error:#}");
     }
 }
