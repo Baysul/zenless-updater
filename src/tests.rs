@@ -158,3 +158,49 @@ fn report_keeps_the_cli_json_schema() {
     assert_eq!(value.as_object().unwrap().len(), fields.len());
     assert!(fields.iter().all(|name| value.get(name).is_some()));
 }
+
+#[test]
+fn pause_holds_the_commit_boundary_and_cancel_wakes_workers() {
+    use std::{sync::mpsc, thread, time::Duration};
+    for cancel in [false, true] {
+        let control = Cancellation::default();
+        assert!(!control.set_paused(true));
+        let task = control.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = task.staging(100, || {
+                task.completed(65, true, true);
+                task.completed(10, true, false);
+                task.completed(5, false, true);
+                assert!(task.set_paused(true));
+                tx.send(None).unwrap();
+                if cancel {
+                    task.checkpoint()?;
+                }
+                Ok(())
+            });
+            tx.send(Some(result.is_ok())).unwrap();
+        });
+        assert_eq!(rx.recv().unwrap(), None);
+        assert_eq!(
+            control.download(),
+            Some(DownloadProgress {
+                downloaded: 70,
+                total: 95,
+                paused: true
+            })
+        );
+        assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+        if cancel {
+            control.cancel();
+        } else {
+            assert!(control.set_paused(false));
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some(!cancel)
+        );
+        worker.join().unwrap();
+        assert!(control.download().is_none());
+    }
+}

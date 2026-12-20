@@ -18,7 +18,7 @@ mod transfer;
 mod updater;
 
 use anyhow::{Context, Result, bail, ensure};
-pub use context::Cancellation;
+pub use context::{Cancellation, DownloadProgress};
 use context::{RunContext, cancelled};
 use serde::Serialize;
 use std::{

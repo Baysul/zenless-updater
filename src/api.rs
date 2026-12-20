@@ -186,7 +186,7 @@ impl Api {
         let _memory = resources.transfer_memory(chunk, download.compression == 1)?;
         let mut last = None;
         for _ in 0..3 {
-            cancelled()?;
+            crate::context::RunContext::current().cancel.checkpoint()?;
             let result = (|| -> Result<()> {
                 let _network = resources.network()?;
                 let response = self.client.get(url.clone()).send()?.error_for_status()?;

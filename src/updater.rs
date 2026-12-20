@@ -591,14 +591,15 @@ fn prepare_stage<'a>(root: &Path, entry: &'a Entry, plan: &'a FilePlan) -> Resul
     })
 }
 
+// Returns true only when a verified chunk actually came from the network.
 fn stage_chunk(
     api: &Api,
     file: &StagedFile<'_>,
     index: usize,
     resources: &Resources,
     buffer: &mut [u8],
-) -> Result<()> {
-    cancelled()?;
+) -> Result<bool> {
+    crate::context::RunContext::current().cancel.checkpoint()?;
     let chunk = &file.entry.asset.chunks[index];
     let planned = &file.plan.chunks[index];
     let check_stage = match file.contents {
@@ -618,7 +619,7 @@ fn stage_chunk(
             &chunk.hash,
             buffer,
         )? {
-            return Ok(());
+            return Ok(false);
         }
     }
     if let Some(source) = &file.source
@@ -639,10 +640,11 @@ fn stage_chunk(
                     buffer,
                 )?)
         {
-            return Ok(());
+            return Ok(false);
         }
     }
-    api.stream_chunk(&file.entry.download, chunk, &file.stage, resources, buffer)
+    api.stream_chunk(&file.entry.download, chunk, &file.stage, resources, buffer)?;
+    Ok(true)
 }
 
 fn finish_stage(file: &StagedFile<'_>, resources: &Resources) -> Result<FileIdentity> {
@@ -706,13 +708,20 @@ fn stage_all(
                 .try_for_each_init(
                     || vec![0u8; CHUNK_BUFFER],
                     |buffer, (file, index)| {
-                        stage_chunk(api, file, index, &resources, buffer).with_context(|| {
-                            format!(
-                                "Staging {} chunk {index} (rerun the command to resume)",
-                                file.entry.asset.name
-                            )
-                        })?;
-                        bar.inc(u64::try_from(file.entry.asset.chunks[index].decoded_size)?);
+                        let fetched = stage_chunk(api, file, index, &resources, buffer)
+                            .with_context(|| {
+                                format!(
+                                    "Staging {} chunk {index} (rerun the command to resume)",
+                                    file.entry.asset.name
+                                )
+                            })?;
+                        let chunk = &file.entry.asset.chunks[index];
+                        crate::context::RunContext::current().cancel.completed(
+                            u64::try_from(chunk.size)?,
+                            matches!(file.plan.chunks[index].source, ChunkSource::Network),
+                            fetched,
+                        );
+                        bar.inc(u64::try_from(chunk.decoded_size)?);
                         Ok::<_, anyhow::Error>(())
                     },
                 )?;
@@ -737,7 +746,9 @@ pub fn apply(api: &Api, root: &Path, plan: &Plan, version: &str, quiet: bool) ->
         "Insufficient free space: need {} staged bytes plus 64 MiB; have {available}",
         plan.stage_bytes
     );
-    let staged = stage_all(api, root, plan, quiet)?;
+    let staged = crate::context::RunContext::current()
+        .cancel
+        .staging(plan.download_bytes, || stage_all(api, root, plan, quiet))?;
     cancelled()?;
     // Detect a release change before committing any of the staged game files.
     ensure!(
@@ -758,6 +769,7 @@ pub fn apply(api: &Api, root: &Path, plan: &Plan, version: &str, quiet: bool) ->
             asset.name
         );
     }
+    crate::ensure_game_closed()?;
     // Every replacement is checksum-verified before ANY destination is replaced.
     for file in &plan.changed {
         cancelled()?;
