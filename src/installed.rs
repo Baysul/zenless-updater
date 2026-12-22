@@ -1,14 +1,14 @@
 //! Versioned, optional source-layout hints. Cached data never replaces target metadata
 //! or proves local integrity: every reused range is checked against the target MD5.
 use crate::{
-    files::{STATE, open_existing, safe_path, sync_parent},
+    files::{STATE, create_temporary, open_existing, safe_path, sync_parent},
     manifest::{Asset, Package, valid_hash, wire},
 };
 use anyhow::{Context, Result, ensure};
 use prost::{Message, bytes::Bytes};
 use std::{
     collections::HashSet,
-    fs::{self, OpenOptions},
+    fs,
     io::{BufWriter, Read, Write},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
@@ -137,13 +137,7 @@ fn save<'a>(
     fs::create_dir_all(path.parent().context("No manifest cache directory")?)?;
     let path = cache_path(root, version)?;
     let temporary = safe_path(root, &PathBuf::from(STATE).join("manifests/snapshot.tmp"))?;
-    let mut file = BufWriter::new(
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temporary)?,
-    );
+    let mut file = BufWriter::new(create_temporary(&temporary)?);
     file.write_all(HEADER)?;
     file.write_all(&[0; PAYLOAD - HEADER.len()])?;
     let mut digest = md5::Context::new();

@@ -786,10 +786,10 @@ fn prepare_stage<'a>(root: &Path, entry: &'a Entry, plan: &'a FilePlan) -> Resul
     let source = open_existing(&game_path(root, &asset.name)?)?;
     let source_unchanged = identity(source.as_ref())? == plan.source_identity;
     let path = stage_path(root, &asset.name, &asset.hash)?;
-    let (stage, fresh) = open_stage(&path)?;
-    let contents = if !fresh {
+    let (stage, leftover) = open_stage(&path)?;
+    let contents = if leftover.is_some() {
         StageContents::Resumed {
-            unchanged: Some(FileIdentity::of(&stage)?) == plan.stage_identity,
+            unchanged: leftover == plan.stage_identity,
         }
     } else if let Some(source) = &source
         && source_unchanged
@@ -1227,6 +1227,7 @@ mod tests {
         Cancellation,
         manifest::{Chunk, Download},
     };
+    use std::os::unix::fs::PermissionsExt;
 
     struct Root(PathBuf);
 
@@ -1406,6 +1407,73 @@ mod tests {
                 assert_eq!(staged.len() as u64, asset.size);
             }
         });
+    }
+
+    /// A changed file whose first chunk only an interrupted stage holds, and whose second
+    /// only the damaged original holds. Returns the entry and the path of its stage.
+    fn interrupted(root: &Root, name: &str) -> (Entry, PathBuf) {
+        let parts = [block(4, 90_000), block(5, 80_000)];
+        let asset = asset(name, &[&parts[0], &parts[1]]);
+        root.write(name, &[&vec![0; parts[0].len()], &*parts[1]].concat());
+        let stage = stage_path(&root.0, name, &asset.hash).unwrap();
+        fs::write(&stage, [&*parts[0], b"unfinished"].concat()).unwrap();
+        (entry(asset), stage)
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn resuming_a_hard_linked_stage_leaves_the_other_file_alone() {
+        run(|| {
+            let root = Root::new("linked");
+            let (entry, stage) = interrupted(&root, "game");
+            let live = root.0.join("live");
+            fs::hard_link(&stage, &live).unwrap();
+            fs::set_permissions(&live, fs::Permissions::from_mode(0o640)).unwrap();
+            let before = fs::read(&live).unwrap();
+            let plan = root.scan(vec![entry], |_| Ok(None));
+            // The linked stage still counts as downloaded data.
+            assert_eq!(plan.download_bytes, 0);
+            root.stage(&plan).unwrap();
+            let asset = &plan.entries[0].asset;
+            assert_eq!(md5::compute(root.staged(asset)).0, asset.hash);
+            assert!(fs::read(&live).unwrap() == before, "the live file changed");
+            assert_eq!(mode(&live), 0o640);
+            let staging = fs::read_dir(stage.parent().unwrap()).unwrap();
+            assert_eq!(staging.count(), 1, "a temporary copy was left behind");
+        });
+    }
+
+    #[test]
+    fn a_read_only_stage_can_be_resumed() {
+        run(|| {
+            let root = Root::new("readonly");
+            let (entry, stage) = interrupted(&root, "game");
+            // Finished stages take the permissions of the file they replace.
+            for path in [&stage, &root.0.join("game")] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+            }
+            let plan = root.scan(vec![entry], |_| Ok(None));
+            assert_eq!(plan.download_bytes, 0);
+            root.stage(&plan).unwrap();
+            let asset = &plan.entries[0].asset;
+            assert_eq!(md5::compute(root.staged(asset)).0, asset.hash);
+            assert_eq!(mode(&stage), 0o444);
+        });
+    }
+
+    #[test]
+    fn a_hard_linked_temporary_file_is_replaced_not_truncated() {
+        let root = Root::new("temporary");
+        root.write("live", b"live");
+        let temporary = root.0.join(STATE).join("metadata.tmp");
+        fs::hard_link(root.0.join("live"), &temporary).unwrap();
+        atomic_write(&root.0, "written", b"new").unwrap();
+        assert_eq!(fs::read(root.0.join("live")).unwrap(), b"live");
+        assert_eq!(fs::read(root.0.join("written")).unwrap(), b"new");
+        assert!(!temporary.exists());
     }
 
     #[test]

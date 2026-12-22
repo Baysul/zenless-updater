@@ -6,8 +6,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
-    io::Write,
-    os::unix::fs::{FileExt, MetadataExt},
+    io::{self, Read, Write},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -45,18 +45,69 @@ pub fn identity(file: Option<&File>) -> Result<Option<FileIdentity>> {
     file.map(FileIdentity::of).transpose()
 }
 
+/// Create an empty file. A leftover is replaced, never truncated: if it is a hard link,
+/// truncating it would also empty the file it is linked to.
+pub fn create_temporary(path: &Path) -> Result<File> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| format!("Removing {}", path.display()));
+        }
+        _ => (),
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("Creating {}", path.display()))
+}
+
+/// Give a hard-linked stage its own copy of the data, keeping what was already downloaded.
+fn detach_stage(path: &Path, stage: &File) -> Result<()> {
+    // Copied in steps so that a large file can be interrupted.
+    const STEP: u64 = 64 * 1024 * 1024;
+    let temporary = path.with_extension("tmp");
+    let mut copy = create_temporary(&temporary)?;
+    while io::copy(&mut stage.take(STEP), &mut copy)
+        .with_context(|| format!("Copying hard-linked stage {}", path.display()))?
+        > 0
+    {
+        cancelled()?;
+    }
+    fs::rename(&temporary, path)
+        .with_context(|| format!("Replacing hard-linked stage {}", path.display()))
+}
+
+/// Open the stage at `path` for writing, or create it. A leftover from an interrupted run
+/// is returned with the identity it was found with, which planning may have seen.
 /// Creation must be exclusive: an existence check cannot distinguish a fresh stage safely.
-pub fn open_stage(path: &Path) -> Result<(File, bool)> {
+pub fn open_stage(path: &Path) -> Result<(File, Option<FileIdentity>)> {
     match OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .open(path)
     {
-        Ok(file) => Ok((file, true)),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            ensure!(metadata(path)?.is_some(), "Staging file disappeared");
-            Ok((OpenOptions::new().read(true).write(true).open(path)?, false))
+        Ok(file) => Ok((file, None)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let leftover = open_existing(path)?.context("Staging file disappeared")?;
+            let found = FileIdentity::of(&leftover)?;
+            let meta = leftover.metadata()?;
+            if meta.nlink() > 1 {
+                detach_stage(path, &leftover)?;
+            } else if meta.mode() & 0o200 == 0 {
+                // A finished stage has the permissions of the file it replaces, which may
+                // be read-only. They are applied again once the stage is complete.
+                let mut permissions = meta.permissions();
+                permissions.set_mode(permissions.mode() | 0o200);
+                leftover.set_permissions(permissions)?;
+            }
+            let stage = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .with_context(|| format!("Reopening stage {}", path.display()))?;
+            Ok((stage, Some(found)))
         }
         Err(error) => Err(error).with_context(|| format!("Opening stage {}", path.display())),
     }
@@ -67,7 +118,7 @@ pub fn open_stage(path: &Path) -> Result<(File, bool)> {
 /// all other errors abort, including a failed reset after a speculative clone.
 #[cfg(target_os = "linux")]
 pub fn try_reflink(source: &File, stage: &File) -> Result<bool> {
-    use std::{io, os::fd::AsRawFd};
+    use std::os::fd::AsRawFd;
 
     cancelled()?;
     let source_meta = source.metadata()?;
@@ -132,7 +183,7 @@ pub fn matches_chunk(
         let count = usize::try_from((end - position).min(buffer.len() as u64))?;
         match file.read_exact_at(&mut buffer[..count], position) {
             Ok(()) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
             Err(error) => return Err(error).context("Reading reusable chunk"),
         }
         digest.consume(&buffer[..count]);
@@ -157,7 +208,7 @@ pub fn safe_path(root: &Path, relative: &Path) -> Result<PathBuf> {
                 "Refusing symlink: {}",
                 path.display()
             ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => {
                 return Err(error).with_context(|| format!("Inspecting {}", path.display()));
             }
@@ -180,7 +231,7 @@ pub fn metadata(path: &Path) -> Result<Option<Metadata>> {
             );
             Ok(Some(meta))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("Inspecting {}", path.display())),
     }
 }
@@ -217,11 +268,7 @@ pub fn sync_parent(path: &Path) -> Result<()> {
 pub fn atomic_write(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let destination = game_path(root, name)?;
     let temporary = safe_path(root, &PathBuf::from(STATE).join("metadata.tmp"))?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temporary)?;
+    let mut file = create_temporary(&temporary)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     game_path(root, name)?;
