@@ -7,10 +7,11 @@ use crate::{
         matches_file, metadata, open_existing, open_stage, safe_path, stage_path, sync_parent,
         try_reflink,
     },
-    hashing::{Md5, hex},
+    hashing::{Hasher, Md5, Range, hex},
     installed::Layout,
-    manifest::{Asset, Category, Chunk, Entry, Package, validate_entries},
+    manifest::{Asset, Category, Entry, Package, validate_entries},
     transfer::{self, Resources},
+    workers::Workers,
 };
 use anyhow::{Context, Result, ensure};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -21,7 +22,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 /// Language code, audio folder, and the name used by the official launcher.
@@ -470,49 +471,98 @@ pub fn progress(total: u64, message: &str, quiet: bool) -> ProgressBar {
 fn compare_files(
     root: &Path,
     entries: &[Entry],
-    jobs: usize,
+    workers: Workers,
     report: impl Fn(usize, bool) -> Result<()> + Sync,
 ) -> Result<()> {
-    parallel(jobs, entries.iter().enumerate(), |queue| {
-        while let Some((index, entry)) = queue.next() {
-            cancelled()?;
-            let asset = &entry.asset;
-            let path = game_path(root, &asset.name)?;
-            report(index, matches_file(&path, asset.size, &asset.hash)?)?;
-        }
-        Ok(())
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    if workers.lanes > 1 {
+        // Largest first, so no big file is left to run alone at the end. A single lane
+        // means a hard disk, where neighboring names are more likely to be close together.
+        order.sort_by_key(|index| Reverse(entries[*index].asset.size));
+    }
+    parallel(workers.jobs, order.into_iter(), |queue| {
+        Hasher::new(workers.lanes).run(
+            || {
+                while let Some(index) = queue.next() {
+                    cancelled()?;
+                    let asset = &entries[index].asset;
+                    let path = game_path(root, &asset.name)?;
+                    if metadata(&path)?.is_some_and(|meta| meta.len() == asset.size) {
+                        let file = Arc::new(File::open(path)?);
+                        let range = Range {
+                            file: Arc::clone(&file),
+                            offset: 0,
+                            length: asset.size,
+                        };
+                        return Ok(Some(((index, file), range)));
+                    }
+                    report(index, false)?;
+                }
+                Ok(None)
+            },
+            |(index, file), digest| {
+                let asset = &entries[index].asset;
+                // The size again: bytes appended while hashing are not in the digest.
+                let matches = digest == Some(asset.hash) && file.metadata()?.len() == asset.size;
+                report(index, matches)
+            },
+        )
     })
 }
 
-/// Find a verified local source for a chunk: the stage first, then the offset the
+/// Find a verified local source for each chunk: the stage first, then the offset the
 /// installed release used, then the same offset in the installed file.
-fn locate_chunk(
-    stage: Option<&File>,
-    original: Option<&File>,
-    chunk: &Chunk,
-    old_offset: Option<u64>,
-    buffer: &mut [u8],
-) -> Result<ChunkSource> {
-    let mut matches = |file: Option<&File>, offset: u64| match file {
-        Some(file) => {
-            let size = u64::from(chunk.decoded_size);
-            matches_chunk(file, offset, size, &chunk.hash, buffer)
-        }
-        None => Ok(false),
+fn locate_chunks(
+    hasher: &mut Hasher,
+    asset: &Asset,
+    stage: Option<&Arc<File>>,
+    original: Option<&Arc<File>>,
+    old_offsets: &[Option<u64>],
+) -> Result<Vec<ChunkSource>> {
+    let mut sources = vec![ChunkSource::Network; asset.chunks.len()];
+    let mut search = |file: Option<&Arc<File>>,
+                      candidate: &dyn Fn(usize) -> Option<ChunkSource>| {
+        let Some(file) = file else { return Ok(()) };
+        let candidates: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| matches!(source, ChunkSource::Network))
+            .filter_map(|(index, _)| Some((index, candidate(index)?)))
+            .collect();
+        let mut candidates = candidates.into_iter();
+        hasher.run(
+            || {
+                Ok(candidates.next().map(|(index, source)| {
+                    let chunk = &asset.chunks[index];
+                    let range = Range {
+                        file: Arc::clone(file),
+                        offset: match source {
+                            ChunkSource::Original(offset) => offset,
+                            _ => chunk.offset,
+                        },
+                        length: u64::from(chunk.decoded_size),
+                    };
+                    ((index, source), range)
+                }))
+            },
+            |(index, source), digest| {
+                if digest == Some(asset.chunks[index].hash) {
+                    sources[index] = source;
+                }
+                Ok(())
+            },
+        )
     };
-    if matches(stage, chunk.offset)? {
-        return Ok(ChunkSource::Stage);
-    }
-    if let Some(offset) = old_offset
-        && offset != chunk.offset
-        && matches(original, offset)?
-    {
-        return Ok(ChunkSource::Original(offset));
-    }
-    if matches(original, chunk.offset)? {
-        return Ok(ChunkSource::Original(chunk.offset));
-    }
-    Ok(ChunkSource::Network)
+    search(stage, &|_| Some(ChunkSource::Stage))?;
+    search(original, &|index| {
+        old_offsets[index]
+            .filter(|offset| *offset != asset.chunks[index].offset)
+            .map(ChunkSource::Original)
+    })?;
+    search(original, &|index| {
+        Some(ChunkSource::Original(asset.chunks[index].offset))
+    })?;
+    Ok(sources)
 }
 
 fn plan_file(
@@ -520,12 +570,12 @@ fn plan_file(
     index: usize,
     asset: &Asset,
     old: Option<&Asset>,
-    buffer: &mut [u8],
+    hasher: &mut Hasher,
 ) -> Result<(FilePlan, Change)> {
-    let original = open_existing(&game_path(root, &asset.name)?)?;
-    let stage = open_existing(&stage_path(root, &asset.name, &asset.hash)?)?;
-    let source_identity = identity(original.as_ref())?;
-    let stage_identity = identity(stage.as_ref())?;
+    let original = open_existing(&game_path(root, &asset.name)?)?.map(Arc::new);
+    let stage = open_existing(&stage_path(root, &asset.name, &asset.hash)?)?.map(Arc::new);
+    let source_identity = identity(original.as_deref())?;
+    let stage_identity = identity(stage.as_deref())?;
     let mut old_chunks: HashMap<(Md5, u32), u64> = HashMap::new();
     for chunk in old.into_iter().flat_map(|old| &old.chunks) {
         old_chunks
@@ -537,12 +587,13 @@ fn plan_file(
         .iter()
         .map(|chunk| old_chunks.get(&(chunk.hash, chunk.decoded_size)).copied())
         .collect();
-    let sources = asset
-        .chunks
-        .iter()
-        .zip(&old_offsets)
-        .map(|(chunk, old)| locate_chunk(stage.as_ref(), original.as_ref(), chunk, *old, buffer))
-        .collect::<Result<Vec<_>>>()?;
+    let sources = locate_chunks(
+        hasher,
+        asset,
+        stage.as_ref(),
+        original.as_ref(),
+        &old_offsets,
+    )?;
     let download_bytes = asset
         .chunks
         .iter()
@@ -575,7 +626,7 @@ fn plan_file(
 pub fn scan(
     root: &Path,
     entries: Vec<Entry>,
-    jobs: usize,
+    workers: Workers,
     quiet: bool,
     old_layout: impl FnOnce(&HashSet<&str>) -> Result<Option<Layout>>,
 ) -> Result<(Plan, Option<Layout>)> {
@@ -592,14 +643,11 @@ pub fn scan(
     };
     let result = control.scanning(total_bytes, || {
         let changed = Mutex::new(Vec::new());
-        compare_files(root, &entries, jobs, |index, matches| {
+        compare_files(root, &entries, workers, |index, matches| {
             if matches {
                 finished(index);
             } else {
-                changed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(index);
+                lock(&changed).push(index);
             }
             Ok(())
         })?;
@@ -624,13 +672,13 @@ pub fn scan(
             .map(|asset| (asset.name.as_str(), asset))
             .collect();
         let planned = parallel_map(
-            jobs,
+            workers.jobs,
             &changed,
-            || vec![0u8; CHUNK_BUFFER],
-            |buffer, index| {
+            || Hasher::new(workers.lanes),
+            |hasher, index| {
                 let asset = &entries[*index].asset;
                 let old = old_assets.get(asset.name.as_str()).copied();
-                let plan = plan_file(root, *index, asset, old, buffer)?;
+                let plan = plan_file(root, *index, asset, old, hasher)?;
                 finished(*index);
                 Ok(plan)
             },
@@ -649,6 +697,10 @@ pub fn scan(
         changes,
     };
     Ok((plan, layout))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 // Hold the persistent, original updater lock across planning when it exists.
@@ -912,7 +964,7 @@ pub fn apply(
     root: &Path,
     plan: &Plan,
     version: &str,
-    jobs: usize,
+    workers: Workers,
     quiet: bool,
 ) -> Result<()> {
     let available = fs2::available_space(root)?;
@@ -925,7 +977,7 @@ pub fn apply(
     let staged = RunContext::current()
         .cancel
         .staging(plan.download_bytes, || {
-            stage_all(api, root, plan, jobs, quiet)
+            stage_all(api, root, plan, workers.jobs, quiet)
         })?;
     cancelled()?;
     // Detect a release change before committing any of the staged game files.
@@ -963,7 +1015,7 @@ pub fn apply(
     let bar = progress(plan.entries.len() as u64, "Verifying installation", quiet);
     let control = RunContext::current().cancel;
     let verify = || {
-        compare_files(root, &plan.entries, jobs, |index, matches| {
+        compare_files(root, &plan.entries, workers, |index, matches| {
             let asset = &plan.entries[index].asset;
             ensure!(matches, "Post-update integrity failure: {}", asset.name);
             bar.inc(1);
@@ -1079,9 +1131,6 @@ mod tests {
         Cancellation,
         manifest::{Chunk, Download},
     };
-    use std::sync::Arc;
-
-    const JOBS: usize = 3;
 
     struct Root(PathBuf);
 
@@ -1102,11 +1151,11 @@ mod tests {
             entries: Vec<Entry>,
             layout: impl FnOnce(&HashSet<&str>) -> Result<Option<Layout>>,
         ) -> Plan {
-            scan(&self.0, entries, JOBS, true, layout).unwrap().0
+            scan(&self.0, entries, workers(), true, layout).unwrap().0
         }
 
         fn stage(&self, plan: &Plan) -> Result<HashMap<usize, FileIdentity>> {
-            stage_all(&Api::new().unwrap(), &self.0, plan, JOBS, true)
+            stage_all(&Api::new().unwrap(), &self.0, plan, workers().jobs, true)
         }
 
         fn staged(&self, asset: &Asset) -> Vec<u8> {
@@ -1118,6 +1167,10 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn workers() -> Workers {
+        Workers { jobs: 3, lanes: 5 }
     }
 
     fn run(work: impl FnOnce()) {
@@ -1230,7 +1283,7 @@ mod tests {
             fs::write(&stage, part(4)).unwrap();
             let mut entries = vec![entry(moved), entry(resumed)];
             entries.extend((0..20).map(|index| entry(asset(&format!("empty{index}"), &[]))));
-            // More files than jobs, each recoverable from its own damaged original.
+            // More files than hash lanes, each recoverable from its own damaged original.
             for index in 0..40 {
                 let name = format!("many{index}");
                 root.write(&name, &[&part(0)[index..], b"tail"].concat());

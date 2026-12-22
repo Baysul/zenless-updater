@@ -13,10 +13,12 @@ mod files;
 mod hashing;
 mod installed;
 mod manifest;
+mod md5x16;
 #[cfg(test)]
 mod tests;
 mod transfer;
 mod updater;
+mod workers;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use context::{Cancellation, DownloadProgress, ScanProgress};
@@ -171,7 +173,7 @@ fn perform(
     let repair = options.mode == Mode::Repair;
     let modifies = options.mode != Mode::Check;
     let root = game_directory(options.game_dir.take())?;
-    let jobs = usize::from(options.jobs);
+    let workers = workers::Workers::new(&root, usize::from(options.jobs));
     let reservation = if modifies {
         ensure_game_closed()?;
         updater::existing_lock(&root)?
@@ -206,7 +208,7 @@ fn perform(
     let (mut plan, layout) = updater::scan(
         &root,
         entries,
-        jobs,
+        workers,
         !options.terminal_progress,
         |changed| {
             let version = local.version.as_deref();
@@ -255,7 +257,7 @@ fn perform(
             installed::remember(&root, &version, &packages, assets.iter());
         }
         let quiet = !options.terminal_progress;
-        updater::apply(&api, &root, &plan, &branch.tag, jobs, quiet)?;
+        updater::apply(&api, &root, &plan, &branch.tag, workers, quiet)?;
         if !options.voice.is_empty() {
             updater::record_voices(&root, &options.voice)?;
         }
