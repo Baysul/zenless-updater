@@ -98,7 +98,7 @@ pub enum Outcome {
     Declined(Report),
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
     pub game_dir: PathBuf,
     pub installed_version: Option<String>,

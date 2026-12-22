@@ -27,17 +27,23 @@ impl FileIdentity {
     pub fn of(file: &File) -> Result<Self> {
         let meta = file.metadata()?;
         ensure!(meta.is_file(), "Expected a regular file");
-        Ok(Self {
+        Ok(Self::from(&meta))
+    }
+
+    pub fn length(self) -> u64 {
+        self.length
+    }
+}
+
+impl From<&Metadata> for FileIdentity {
+    fn from(meta: &Metadata) -> Self {
+        Self {
             device: meta.dev(),
             inode: meta.ino(),
             length: meta.len(),
             modified: (meta.mtime(), meta.mtime_nsec()),
             changed: (meta.ctime(), meta.ctime_nsec()),
-        })
-    }
-
-    pub fn length(self) -> u64 {
-        self.length
+        }
     }
 }
 

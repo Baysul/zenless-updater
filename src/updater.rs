@@ -449,6 +449,8 @@ pub struct FilePlan {
 pub struct Plan {
     pub entries: Vec<Entry>,
     pub changed: Vec<FilePlan>,
+    /// For each entry, the installed file that matched its checksum, if it did.
+    pub intact: Vec<Option<FileIdentity>>,
     pub changes: Vec<Change>,
     pub download_bytes: u64,
     pub stage_bytes: u64,
@@ -469,20 +471,22 @@ pub fn progress(total: u64, message: &str, quiet: bool) -> ProgressBar {
     bar
 }
 
-/// Compare every file with its official size and checksum. `report` receives each entry's index and whether the installed file matches.
+/// Compare the `selected` entries with their official size and checksum. `report` receives
+/// each entry's index and the identity of the installed file if it matches. The identity
+/// is from before hashing, so a file written to since then no longer has it.
 fn compare_files(
     root: &Path,
     entries: &[Entry],
+    mut selected: Vec<usize>,
     workers: Workers,
-    report: impl Fn(usize, bool) -> Result<()> + Sync,
+    report: impl Fn(usize, Option<FileIdentity>) -> Result<()> + Sync,
 ) -> Result<()> {
-    let mut order: Vec<usize> = (0..entries.len()).collect();
     if workers.lanes > 1 {
         // Largest first, so no big file is left to run alone at the end. A single lane
         // means a hard disk, where neighboring names are more likely to be close together.
-        order.sort_by_key(|index| Reverse(entries[*index].asset.size));
+        selected.sort_by_key(|index| Reverse(entries[*index].asset.size));
     }
-    parallel(workers.jobs, order.into_iter(), |queue| {
+    parallel(workers.jobs, selected.into_iter(), |queue| {
         Hasher::new(workers.lanes).run(
             || {
                 while let Some(index) = queue.next() {
@@ -491,22 +495,23 @@ fn compare_files(
                     let path = game_path(root, &asset.name)?;
                     if metadata(&path)?.is_some_and(|meta| meta.len() == asset.size) {
                         let file = Arc::new(File::open(path)?);
+                        let identity = FileIdentity::of(&file)?;
                         let range = Range {
                             file: Arc::clone(&file),
                             offset: 0,
                             length: asset.size,
                         };
-                        return Ok(Some(((index, file), range)));
+                        return Ok(Some(((index, file, identity), range)));
                     }
-                    report(index, false)?;
+                    report(index, None)?;
                 }
                 Ok(None)
             },
-            |(index, file), digest| {
+            |(index, file, identity), digest| {
                 let asset = &entries[index].asset;
                 // The size again: bytes appended while hashing are not in the digest.
                 let matches = digest == Some(asset.hash) && file.metadata()?.len() == asset.size;
-                report(index, matches)
+                report(index, matches.then_some(identity))
             },
         )
     })
@@ -644,17 +649,19 @@ pub fn scan(
         control.scanned(entries[index].asset.size);
     };
     let result = control.scanning(total_bytes, || {
-        let changed = Mutex::new(Vec::new());
-        compare_files(root, &entries, workers, |index, matches| {
-            if matches {
+        let intact = Mutex::new(vec![None; entries.len()]);
+        let all = (0..entries.len()).collect();
+        compare_files(root, &entries, all, workers, |index, identity| {
+            if identity.is_some() {
+                lock(&intact)[index] = identity;
                 finished(index);
-            } else {
-                lock(&changed).push(index);
             }
             Ok(())
         })?;
-        let mut changed = changed.into_inner().unwrap_or_else(PoisonError::into_inner);
-        changed.sort_unstable();
+        let intact = intact.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let changed: Vec<usize> = (0..entries.len())
+            .filter(|index| intact[*index].is_none())
+            .collect();
         let mut existing = HashSet::new();
         for index in &changed {
             cancelled()?;
@@ -685,10 +692,10 @@ pub fn scan(
                 Ok(plan)
             },
         )?;
-        Ok::<_, anyhow::Error>((planned, layout))
+        Ok::<_, anyhow::Error>((planned, intact, layout))
     });
     bar.finish_and_clear();
-    let (planned, layout) = result?;
+    let (planned, intact, layout) = result?;
     let (files, changes): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
     let plan = Plan {
         download_bytes: changes.iter().map(|c| c.download_bytes).sum(),
@@ -696,6 +703,7 @@ pub fn scan(
         total_bytes,
         entries,
         changed: files,
+        intact,
         changes,
     };
     Ok((plan, layout))
@@ -1045,6 +1053,38 @@ fn stage_all(
         .unwrap_or_else(PoisonError::into_inner))
 }
 
+/// Prove that the whole selected installation is correct after replacing files. Files the
+/// scan found correct are hashed again only if anything about them changed since.
+fn verify_installed(root: &Path, plan: &Plan, workers: Workers, quiet: bool) -> Result<()> {
+    let mut suspects = Vec::new();
+    let mut bytes = 0;
+    for (index, (entry, intact)) in plan.entries.iter().zip(&plan.intact).enumerate() {
+        cancelled()?;
+        let current = metadata(&game_path(root, &entry.asset.name)?)?;
+        if intact.is_none() || *intact != current.as_ref().map(FileIdentity::from) {
+            suspects.push(index);
+            bytes += entry.asset.size;
+        }
+    }
+    let bar = progress(suspects.len() as u64, "Verifying installation", quiet);
+    let control = RunContext::current().cancel;
+    let verified = control.scanning(bytes, || {
+        compare_files(root, &plan.entries, suspects, workers, |index, identity| {
+            let asset = &plan.entries[index].asset;
+            ensure!(
+                identity.is_some(),
+                "Post-update integrity failure: {}",
+                asset.name
+            );
+            bar.inc(1);
+            control.scanned(asset.size);
+            Ok(())
+        })
+    });
+    bar.finish_and_clear();
+    verified
+}
+
 pub fn apply(
     api: &Api,
     root: &Path,
@@ -1107,21 +1147,7 @@ pub fn apply(
         .try_for_each(|directory| sync_directory(directory));
     replaced?;
     synchronized?;
-    // Verify the entire selected installation, including previously unchanged files.
-    let bar = progress(plan.entries.len() as u64, "Verifying installation", quiet);
-    let control = RunContext::current().cancel;
-    let verify = || {
-        compare_files(root, &plan.entries, workers, |index, matches| {
-            let asset = &plan.entries[index].asset;
-            ensure!(matches, "Post-update integrity failure: {}", asset.name);
-            bar.inc(1);
-            control.scanned(asset.size);
-            Ok(())
-        })
-    };
-    let verified = control.scanning(plan.total_bytes, verify);
-    bar.finish_and_clear();
-    verified?;
+    verify_installed(root, plan, workers, quiet)?;
     cancelled()?;
     write_metadata(root, plan, version)?;
     Ok(())
