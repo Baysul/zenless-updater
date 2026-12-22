@@ -42,6 +42,7 @@ pub enum Mode {
 pub struct Options {
     pub mode: Mode,
     pub game_dir: Option<PathBuf>,
+    /// Files checked and chunks processed at once. Up to twice as many are downloaded.
     pub jobs: u8,
     pub full: bool,
     pub voice: Vec<String>,

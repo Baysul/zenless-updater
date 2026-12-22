@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
 };
@@ -36,8 +36,8 @@ impl FileIdentity {
         })
     }
 
-    pub fn same_file(self, other: Self) -> bool {
-        self.device == other.device && self.inode == other.inode && self.length == other.length
+    pub fn length(self) -> u64 {
+        self.length
     }
 }
 
@@ -191,28 +191,6 @@ pub fn open_existing(path: &Path) -> Result<Option<File>> {
     } else {
         Ok(None)
     }
-}
-
-fn hash_file(path: &Path) -> Result<Md5> {
-    let mut file = File::open(path)?;
-    let mut buffer = vec![0u8; 1024 * 1024];
-    let mut hash = md5::Context::new();
-    loop {
-        cancelled()?;
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hash.consume(&buffer[..read]);
-    }
-    Ok(hash.finalize().0)
-}
-
-pub fn matches_file(path: &Path, size: u64, hash: &Md5) -> Result<bool> {
-    Ok(match metadata(path)? {
-        Some(meta) if meta.len() == size => hash_file(path)? == *hash,
-        _ => false,
-    })
 }
 
 pub fn stage_path(root: &Path, name: &str, hash: &Md5) -> Result<PathBuf> {

@@ -3,7 +3,7 @@ use crate::{
     context::parallel_map,
     hashing::{Md5, parse},
     manifest::{Branch, Chunk, Download, Entry, Package, decode_entries, validate_entries},
-    transfer::{self, Resources},
+    transfer::{self, Buffers, Resources},
 };
 use anyhow::{Context, Result, ensure};
 use reqwest::{Url, blocking::Client};
@@ -187,7 +187,7 @@ impl Api {
         chunk: &Chunk,
         target: &File,
         resources: &Resources,
-        buffer: &mut [u8],
+        buffers: &mut Buffers,
     ) -> Result<()> {
         let url = download_url(download, &chunk.name)?;
         let _memory = resources.transfer_memory(chunk, download.compression == 1)?;
@@ -195,7 +195,6 @@ impl Api {
         for _ in 0..3 {
             crate::context::RunContext::current().cancel.checkpoint()?;
             let result = (|| -> Result<()> {
-                let _network = resources.network()?;
                 let response = self.client.get(url.clone()).send()?.error_for_status()?;
                 ensure!(
                     response.status() == reqwest::StatusCode::OK,
@@ -214,7 +213,7 @@ impl Api {
                     download.compression,
                     target,
                     resources,
-                    buffer,
+                    buffers,
                 )
             })();
             match result {

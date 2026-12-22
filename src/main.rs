@@ -21,7 +21,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 struct Args {
     #[arg(short = 'd', long, global = true, value_name = "DIR")]
     game_dir: Option<PathBuf>,
-    /// Parallel file checks and chunk transfers (1-32)
+    /// Threads for checking files (1-32). Twice as many chunks download at once, up to 32
     #[arg(short = 'j', long, global = true, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=32))]
     jobs: u8,
     /// Include every optional resource category, not just base + installed categories

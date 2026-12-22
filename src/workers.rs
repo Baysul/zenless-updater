@@ -11,6 +11,8 @@ pub struct Workers {
     pub jobs: usize,
     /// Files or chunks that each hashing thread reads in turn.
     pub lanes: usize,
+    /// Chunk requests in flight. Each waits on the network for most of its life.
+    pub transfers: usize,
 }
 
 impl Workers {
@@ -31,6 +33,8 @@ impl Workers {
             } else {
                 (share / jobs).clamp(1, LANES)
             },
+            // A transfer needs a connection and may hold two staged files with originals.
+            transfers: (jobs * 2).min(32).min(share / 6).max(1),
         }
     }
 }
@@ -124,11 +128,14 @@ mod tests {
 
     #[test]
     fn limits_follow_jobs_storage_and_open_files() {
-        let lanes = |jobs, files, disk| Workers::within(jobs, files, disk).lanes;
-        assert_eq!(lanes(4, 1024, false), 16);
-        assert_eq!(lanes(32, 1024, false), 16);
-        assert_eq!(lanes(4, 1024, true), 1);
-        assert_eq!(lanes(4, 64, false), 8);
-        assert_eq!(lanes(32, 8, false), 1);
+        let counts = |jobs, files, disk| {
+            let workers = Workers::within(jobs, files, disk);
+            (workers.lanes, workers.transfers)
+        };
+        assert_eq!(counts(4, 1024, false), (16, 8));
+        assert_eq!(counts(32, 1024, false), (16, 32));
+        assert_eq!(counts(4, 1024, true), (1, 8));
+        assert_eq!(counts(4, 64, false), (8, 5));
+        assert_eq!(counts(32, 8, false), (1, 1));
     }
 }

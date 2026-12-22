@@ -1,18 +1,18 @@
 //! Bounded streaming and resource admission shared by all chunk workers.
 use crate::{cancelled, files::CHUNK_BUFFER, manifest::Chunk};
 use anyhow::{Context, Result, ensure};
-use reqwest::blocking::Response;
 use std::{
     fs::File,
-    io::{self, BufReader, Read},
+    io::{self, Read},
     os::unix::fs::FileExt,
-    sync::{Condvar, Mutex, mpsc},
-    thread,
+    sync::{Condvar, Mutex},
     time::Duration,
 };
+use zstd::stream::raw::{DParameter, Decoder, Operation};
 
 const MEMORY_LIMIT: usize = 128 * 1024 * 1024;
-const PIPE_BUFFERS: usize = 2;
+/// Zstandard produces at most this much from one block, so larger writes cost no copies.
+const OUTPUT_BUFFER: usize = 128 * 1024;
 
 struct Budget {
     available: Mutex<usize>,
@@ -70,31 +70,23 @@ impl Drop for Permit<'_> {
     }
 }
 
+/// Transfers mostly wait for the network, so more of them run than there are jobs.
+/// Decoding, hashing and disk access stay limited to the number of jobs.
 pub struct Resources {
-    network: Budget,
     processing: Budget,
-    disk: Budget,
     memory: Budget,
 }
 
 impl Resources {
-    pub fn new(workers: usize) -> Self {
-        let workers = workers.max(1);
-        let cpus = thread::available_parallelism().map_or(workers, std::num::NonZeroUsize::get);
+    pub fn new(jobs: usize) -> Self {
         Self {
-            network: Budget::new(workers),
-            processing: Budget::new(workers.min(cpus)),
-            disk: Budget::new(workers.min(4)),
+            processing: Budget::new(jobs.max(1)),
             memory: Budget::new(MEMORY_LIMIT),
         }
     }
 
-    pub fn network(&self) -> Result<Permit<'_>> {
-        self.network.acquire(1)
-    }
-
-    pub fn disk(&self) -> Result<Permit<'_>> {
-        self.disk.acquire(1)
+    pub fn processing(&self) -> Result<Permit<'_>> {
+        self.processing.acquire(1)
     }
 
     pub fn transfer_memory(&self, chunk: &Chunk, compressed: bool) -> Result<Permit<'_>> {
@@ -103,26 +95,30 @@ impl Resources {
         } else {
             0
         };
-        // Two recycled network buffers, one decoder input buffer and one output
-        // buffer, plus the maximum permitted Zstandard history window. This is
-        // an application transfer budget, not a cap on TLS/kernel/allocator RSS.
-        self.memory
-            .acquire(window + (PIPE_BUFFERS + 2) * CHUNK_BUFFER)
-    }
-
-    fn processing(&self) -> Result<Permit<'_>> {
-        self.processing.acquire(1)
-    }
-
-    fn write(&self, file: &File, bytes: &[u8], offset: u64) -> Result<()> {
-        let _disk = self.disk()?;
-        file.write_all_at(bytes, offset)
-            .context("Writing staged chunk")
+        // The worker's buffers plus the maximum permitted Zstandard history window. This
+        // is an application transfer budget, not a cap on TLS/kernel/allocator RSS.
+        self.memory.acquire(window + CHUNK_BUFFER + OUTPUT_BUFFER)
     }
 }
 
 fn window_log(chunk: &Chunk) -> u32 {
     chunk.decoded_size.saturating_sub(1).bit_width().max(10)
+}
+
+/// One worker's reusable buffers. Decoders are not kept: each holds on to the largest
+/// history window it has used, which the memory budget only covers during a transfer.
+pub struct Buffers {
+    input: Vec<u8>,
+    pub output: Vec<u8>,
+}
+
+impl Buffers {
+    pub fn new() -> Self {
+        Self {
+            input: vec![0; CHUNK_BUFFER],
+            output: vec![0; OUTPUT_BUFFER],
+        }
+    }
 }
 
 /// Copy and verify simultaneously. A failed copy is speculative unpublished
@@ -132,7 +128,6 @@ pub fn copy_local(
     target: &File,
     chunk: &Chunk,
     source_offset: u64,
-    resources: &Resources,
     buffer: &mut [u8],
 ) -> Result<bool> {
     let size = u64::from(chunk.decoded_size);
@@ -148,203 +143,216 @@ pub fn copy_local(
     while position < size {
         cancelled()?;
         let count = usize::try_from((size - position).min(buffer.len() as u64))?;
-        {
-            let _disk = resources.disk()?;
-            match source.read_exact_at(&mut buffer[..count], source_offset + position) {
-                Ok(()) => (),
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
-                Err(error) => return Err(error).context("Reading source chunk"),
-            }
+        match source.read_exact_at(&mut buffer[..count], source_offset + position) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(error) => return Err(error).context("Reading source chunk"),
         }
-        {
-            let _processing = resources.processing()?;
-            hash.consume(&buffer[..count]);
-        }
-        resources.write(target, &buffer[..count], chunk.offset + position)?;
+        hash.consume(&buffer[..count]);
+        target
+            .write_all_at(&buffer[..count], chunk.offset + position)
+            .context("Writing staged chunk")?;
         position += count as u64;
     }
     Ok(hash.finalize().0 == chunk.hash)
 }
 
-/// Network producers run outside the chunk pool. Each has exactly two recycled
-/// buffers, so consumers can never deadlock waiting for producers in their pool.
+/// Decode, verify and write a download as it arrives. The kernel's socket buffer keeps
+/// receiving while this thread decodes, so no separate network thread is needed.
 pub fn stream(
-    response: Response,
+    mut response: impl Read,
     chunk: &Chunk,
     compression: u8,
     target: &File,
     resources: &Resources,
-    buffer: &mut [u8],
+    buffers: &mut Buffers,
 ) -> Result<()> {
-    let (filled_tx, filled_rx) = mpsc::sync_channel(PIPE_BUFFERS);
-    let (empty_tx, empty_rx) = mpsc::sync_channel(PIPE_BUFFERS);
-    for _ in 0..PIPE_BUFFERS {
-        empty_tx.send(vec![0u8; CHUNK_BUFFER])?;
-    }
-    thread::scope(|scope| {
-        let context = crate::context::RunContext::current();
-        let network = scope.spawn(move || context.enter(|| pump(response, &filled_tx, &empty_rx)));
-        let result = (|| -> Result<()> {
-            let reader = ChannelReader {
-                filled: filled_rx,
-                empty: empty_tx,
-                current: Vec::new(),
-                position: 0,
-            };
-            let mut compressed = CheckedReader {
-                inner: reader,
-                expected: u64::from(chunk.size),
-                count: 0,
-            };
-            match compression {
-                0 => decoded(&mut compressed, chunk, target, resources, buffer)?,
-                1 => {
-                    let input = BufReader::with_capacity(CHUNK_BUFFER, &mut compressed);
-                    let mut decoder = zstd::stream::read::Decoder::with_buffer(input)?;
-                    decoder.window_log_max(window_log(chunk))?;
-                    decoded(&mut decoder, chunk, target, resources, buffer)?;
-                }
-                _ => anyhow::bail!("Unknown Sophon compression {compression}"),
-            }
-            compressed.finish()
-        })();
-        // `result`'s reader has dropped, disconnecting both channels on failures.
-        // Join the real producer completion, including when decoding was rejected.
-        let produced = network
-            .join()
-            .map_err(|_| anyhow::anyhow!("Network reader panicked"))?;
-        result?;
-        produced
-    })
-}
-
-fn decoded(
-    reader: &mut impl Read,
-    chunk: &Chunk,
-    target: &File,
-    resources: &Resources,
-    buffer: &mut [u8],
-) -> Result<()> {
-    let size = u64::from(chunk.decoded_size);
-    let mut position = 0u64;
-    let mut hash = md5::Context::new();
+    let Buffers { input, output } = buffers;
+    let mut decoder = match compression {
+        0 => None,
+        1 => {
+            let mut decoder = Decoder::new()?;
+            decoder.set_parameter(DParameter::WindowLogMax(window_log(chunk)))?;
+            Some(decoder)
+        }
+        _ => anyhow::bail!("Unknown Sophon compression {compression}"),
+    };
+    let mut written = Decoded {
+        chunk,
+        target,
+        position: 0,
+        hash: md5::Context::new(),
+    };
+    let mut received = 0u64;
+    let mut complete = decoder.is_none();
     loop {
-        cancelled()?;
-        let count = {
-            let _processing = resources.processing()?;
-            let count = reader.read(buffer)?;
-            ensure!(
-                position + count as u64 <= size,
-                "Download exceeds declared decoded size"
-            );
-            hash.consume(&buffer[..count]);
-            count
-        };
+        let count = fill(&mut response, input)?;
         if count == 0 {
             break;
         }
-        resources.write(target, &buffer[..count], chunk.offset + position)?;
-        position += count as u64;
-    }
-    ensure!(position == size, "Decompressed download size mismatch");
-    ensure!(hash.finalize().0 == chunk.hash, "MD5 mismatch");
-    Ok(())
-}
-
-fn pump(
-    mut response: Response,
-    filled: &mpsc::SyncSender<io::Result<Vec<u8>>>,
-    empty: &mpsc::Receiver<Vec<u8>>,
-) -> Result<()> {
-    loop {
-        cancelled()?;
-        let Ok(mut bytes) = empty.recv() else {
-            return Ok(());
-        };
-        bytes.resize(CHUNK_BUFFER, 0);
-        match response.read(&mut bytes) {
-            Ok(0) => return Ok(()),
-            Ok(count) => {
-                bytes.truncate(count);
-                if filled.send(Ok(bytes)).is_err() {
-                    return Ok(());
-                }
-            }
-            Err(error) => {
-                let _ = filled.send(Err(error));
-                return Ok(());
-            }
-        }
-    }
-}
-
-struct ChannelReader {
-    filled: mpsc::Receiver<io::Result<Vec<u8>>>,
-    empty: mpsc::SyncSender<Vec<u8>>,
-    current: Vec<u8>,
-    position: usize,
-}
-
-impl Read for ChannelReader {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        cancelled().map_err(io::Error::other)?;
-        if self.position == self.current.len() {
-            let previous = std::mem::take(&mut self.current);
-            if !previous.is_empty() {
-                let _ = self.empty.send(previous);
-            }
-            self.position = 0;
-            loop {
-                cancelled().map_err(io::Error::other)?;
-                match self.filled.recv_timeout(Duration::from_millis(100)) {
-                    Ok(bytes) => {
-                        self.current = bytes?;
-                        break;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => (),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
-                }
-            }
-        }
-        let count = buffer.len().min(self.current.len() - self.position);
-        buffer[..count].copy_from_slice(&self.current[self.position..self.position + count]);
-        self.position += count;
-        Ok(count)
-    }
-}
-
-struct CheckedReader<R> {
-    inner: R,
-    expected: u64,
-    count: u64,
-}
-
-impl<R: Read> Read for CheckedReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let limit = usize::try_from((self.expected - self.count + 1).min(buffer.len() as u64))
-            .map_err(io::Error::other)?;
-        let count = self.inner.read(&mut buffer[..limit])?;
-        if self.count + count as u64 > self.expected {
-            return Err(io::Error::other("Download exceeds declared size"));
-        }
-        self.count += count as u64;
-        Ok(count)
-    }
-}
-
-impl<R: Read> CheckedReader<R> {
-    fn finish(mut self) -> Result<()> {
+        received += count as u64;
         ensure!(
-            self.count == self.expected,
-            "Compressed download size mismatch"
-        );
-        ensure!(
-            self.read(&mut [0u8; 1])? == 0,
+            received <= u64::from(chunk.size),
             "Download exceeds declared size"
         );
+        let _processing = resources.processing()?;
+        let Some(decoder) = &mut decoder else {
+            written.write(&input[..count])?;
+            continue;
+        };
+        let mut pending = &input[..count];
+        loop {
+            let status = decoder.run_on_buffers(pending, output)?;
+            pending = &pending[status.bytes_read..];
+            written.write(&output[..status.bytes_written])?;
+            complete = status.remaining == 0;
+            // A full output buffer means the decoder may still be holding data back.
+            if pending.is_empty() && (complete || status.bytes_written < output.len()) {
+                break;
+            }
+        }
+    }
+    ensure!(
+        received == u64::from(chunk.size) && complete,
+        "Compressed download size mismatch"
+    );
+    written.finish()
+}
+
+/// Read until the buffer is full or the response ends.
+fn fill(response: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        cancelled()?;
+        match response.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error).context("Reading download"),
+        }
+    }
+    Ok(filled)
+}
+
+struct Decoded<'a> {
+    chunk: &'a Chunk,
+    target: &'a File,
+    position: u64,
+    hash: md5::Context,
+}
+
+impl Decoded<'_> {
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.position + bytes.len() as u64 <= u64::from(self.chunk.decoded_size),
+            "Download exceeds declared decoded size"
+        );
+        self.hash.consume(bytes);
+        self.target
+            .write_all_at(bytes, self.chunk.offset + self.position)
+            .context("Writing staged chunk")?;
+        self.position += bytes.len() as u64;
         Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        ensure!(
+            self.position == u64::from(self.chunk.decoded_size),
+            "Decompressed download size mismatch"
+        );
+        ensure!(self.hash.finalize().0 == self.chunk.hash, "MD5 mismatch");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cancellation, context::RunContext};
+
+    /// Returns a few bytes per read, as a slow connection would.
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.0.len().min(buffer.len()).min(1777);
+            self.0.read(&mut buffer[..count])
+        }
+    }
+
+    fn target() -> File {
+        let path = std::env::temp_dir().join(format!(
+            "zenless-stream-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        file
+    }
+
+    fn chunk(decoded: &[u8], wire: &[u8]) -> Chunk {
+        Chunk {
+            name: "chunk".into(),
+            hash: md5::compute(decoded).0,
+            offset: 5,
+            size: u32::try_from(wire.len()).unwrap(),
+            decoded_size: u32::try_from(decoded.len()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn downloads_are_accepted_only_when_complete_and_intact() {
+        let mut data: Vec<u8> = (0..700_000u32)
+            .flat_map(|i| (i.wrapping_mul(2_654_435_761) >> 13).to_le_bytes())
+            .collect();
+        data.extend(vec![7; 900_000]);
+        let packed = zstd::encode_all(data.as_slice(), 3).unwrap();
+        let file = target();
+        let resources = Resources::new(1);
+        let mut buffers = Buffers::new();
+        let mut receive = |wire: &[u8], chunk: &Chunk, compression| {
+            stream(
+                Trickle(wire),
+                chunk,
+                compression,
+                &file,
+                &resources,
+                &mut buffers,
+            )
+        };
+        RunContext::new(Cancellation::default(), false).enter(|| {
+            let good = chunk(&data, &packed);
+            let stored = chunk(&data, &data);
+            receive(&packed, &good, 1).unwrap();
+            let mut written = vec![0; data.len()];
+            file.read_exact_at(&mut written, 5).unwrap();
+            assert_eq!(md5::compute(&written), md5::compute(&data));
+            receive(&data, &stored, 0).unwrap();
+
+            // No failure may affect the next chunk of the same worker.
+            assert!(receive(&packed[..packed.len() - 1], &good, 1).is_err());
+            receive(&packed, &good, 1).unwrap();
+            let half = chunk(&data, &packed[..packed.len() / 2]);
+            assert!(receive(&packed[..packed.len() / 2], &half, 1).is_err());
+            receive(&packed, &good, 1).unwrap();
+
+            let surplus = [&packed[..], b"x"].concat();
+            assert!(receive(&surplus, &good, 1).is_err());
+            assert!(receive(&surplus, &chunk(&data, &surplus), 1).is_err());
+            assert!(receive(&data[1..], &stored, 0).is_err());
+            assert!(receive(&packed, &chunk(&data[1..], &packed), 1).is_err());
+            assert!(receive(b"", &good, 1).is_err());
+            let mut other = data.clone();
+            other[1_000_000] ^= 1;
+            assert!(receive(&packed, &chunk(&other, &packed), 1).is_err());
+            assert!(receive(&other, &stored, 0).is_err());
+            assert!(receive(&packed, &good, 2).is_err());
+        });
     }
 }

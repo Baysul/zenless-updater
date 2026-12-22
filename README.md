@@ -69,13 +69,13 @@ Add `-d` and the path to your game folder:
 
 ## Adjust the speed
 
-The updater handles up to 4 file checks or downloads at a time. If you have a fast drive and internet connection, try increasing this to 8:
+The updater uses up to 4 threads to check files and downloads up to 8 pieces of data at a time. If you have a fast drive and internet connection, try 8 threads, which also doubles the downloads:
 
 ```sh
 ./target/release/zenless-updater -j 8 update
 ```
 
-You can choose a value from 1 to 32. Higher isn't always faster.
+You can choose a value from 1 to 32, with at most 32 downloads at a time. Higher isn't always faster. On a hard disk, a lower value such as 1 may be faster.
 
 For all available options:
 

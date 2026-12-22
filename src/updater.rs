@@ -3,14 +3,13 @@ use crate::{
     cancelled,
     context::{RunContext, parallel, parallel_map},
     files::{
-        CHUNK_BUFFER, FileIdentity, STATE, atomic_write, game_path, identity, matches_chunk,
-        matches_file, metadata, open_existing, open_stage, safe_path, stage_path, sync_parent,
-        try_reflink,
+        FileIdentity, STATE, atomic_write, game_path, identity, matches_chunk, metadata,
+        open_existing, open_stage, safe_path, stage_path, sync_parent, try_reflink,
     },
     hashing::{Hasher, Md5, Range, hex},
     installed::Layout,
     manifest::{Asset, Category, Entry, Package, validate_entries},
-    transfer::{self, Resources},
+    transfer::{self, Buffers, Resources},
     workers::Workers,
 };
 use anyhow::{Context, Result, ensure};
@@ -22,7 +21,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 /// Language code, audio folder, and the name used by the official launcher.
@@ -750,9 +752,11 @@ struct StagedFile<'a> {
     plan: &'a FilePlan,
     path: PathBuf,
     source: Option<File>,
-    stage: File,
+    stage: Arc<File>,
     contents: StageContents,
     source_unchanged: bool,
+    /// Chunks not yet staged. The worker that stages the last one finishes the file.
+    remaining: AtomicUsize,
 }
 
 fn should_reflink(entry: &Entry, plan: &FilePlan, source_size: u64) -> bool {
@@ -807,9 +811,10 @@ fn prepare_stage<'a>(root: &Path, entry: &'a Entry, plan: &'a FilePlan) -> Resul
         plan,
         path,
         source,
-        stage,
+        stage: Arc::new(stage),
         contents,
         source_unchanged,
+        remaining: AtomicUsize::new(asset.chunks.len()),
     })
 }
 
@@ -819,7 +824,7 @@ fn stage_chunk(
     file: &StagedFile<'_>,
     index: usize,
     resources: &Resources,
-    buffer: &mut [u8],
+    buffers: &mut Buffers,
 ) -> Result<bool> {
     RunContext::current().cancel.checkpoint()?;
     let chunk = &file.entry.asset.chunks[index];
@@ -833,13 +838,13 @@ fn stage_chunk(
         }
     };
     if check_stage {
-        let _disk = resources.disk()?;
+        let _processing = resources.processing()?;
         if matches_chunk(
             &file.stage,
             chunk.offset,
             u64::from(chunk.decoded_size),
             &chunk.hash,
-            buffer,
+            &mut buffers.output,
         )? {
             return Ok(false);
         }
@@ -851,55 +856,130 @@ fn stage_chunk(
             ChunkSource::Original(offset) => offset,
             _ => planned.old_offset.unwrap_or(chunk.offset),
         };
-        if transfer::copy_local(source, &file.stage, chunk, offset, resources, buffer)?
-            || (offset != chunk.offset
-                && transfer::copy_local(
-                    source,
-                    &file.stage,
-                    chunk,
-                    chunk.offset,
-                    resources,
-                    buffer,
-                )?)
-        {
+        let _processing = resources.processing()?;
+        let mut copy =
+            |offset| transfer::copy_local(source, &file.stage, chunk, offset, &mut buffers.output);
+        if copy(offset)? || (offset != chunk.offset && copy(chunk.offset)?) {
             return Ok(false);
         }
     }
-    api.stream_chunk(&file.entry.download, chunk, &file.stage, resources, buffer)?;
+    api.stream_chunk(&file.entry.download, chunk, &file.stage, resources, buffers)?;
     Ok(true)
 }
 
-fn finish_stage(file: &StagedFile<'_>, resources: &Resources) -> Result<FileIdentity> {
-    cancelled()?;
-    let _disk = resources.disk()?;
-    let current = open_existing(&file.path)?.context("Staging file disappeared")?;
-    ensure!(
-        FileIdentity::of(&file.stage)?.same_file(FileIdentity::of(&current)?),
-        "Staging file replaced while downloading"
-    );
-    if let Some(source) = &file.source {
-        file.stage
-            .set_permissions(source.metadata()?.permissions())?;
+/// Hands out chunks file by file and finishes each file once its last chunk is staged.
+/// Files are opened only as workers reach them, which bounds open descriptors.
+struct Stager<'a> {
+    root: &'a Path,
+    plan: &'a Plan,
+    lanes: usize,
+    resources: Resources,
+    pending: Mutex<Pending<'a>>,
+    /// Completely staged and synchronized files that still need verification.
+    synced: Mutex<Vec<(Arc<StagedFile<'a>>, FileIdentity)>>,
+    hasher: Mutex<Hasher>,
+    verified: Mutex<HashMap<usize, FileIdentity>>,
+}
+
+struct Pending<'a> {
+    files: std::vec::IntoIter<&'a FilePlan>,
+    current: Option<(Arc<StagedFile<'a>>, std::ops::Range<usize>)>,
+}
+
+impl<'a> Stager<'a> {
+    /// The next chunk to stage. A file without chunks is returned once, with none.
+    #[allow(clippy::type_complexity)]
+    fn next_chunk(&self) -> Result<Option<(Arc<StagedFile<'a>>, Option<usize>)>> {
+        let mut pending = lock(&self.pending);
+        loop {
+            if let Some((file, chunks)) = &mut pending.current
+                && let Some(index) = chunks.next()
+            {
+                return Ok(Some((Arc::clone(file), Some(index))));
+            }
+            cancelled()?;
+            pending.current = None;
+            let Some(plan) = pending.files.next() else {
+                return Ok(None);
+            };
+            let entry = &self.plan.entries[plan.entry];
+            let file = Arc::new(prepare_stage(self.root, entry, plan)?);
+            if plan.chunks.is_empty() {
+                return Ok(Some((file, None)));
+            }
+            pending.current = Some((file, 0..plan.chunks.len()));
+        }
     }
-    file.stage.sync_all()?;
-    let asset = &file.entry.asset;
-    ensure!(
-        matches_file(&file.path, asset.size, &asset.hash)?,
-        "Final file checksum mismatch: {}",
-        asset.name
-    );
-    FileIdentity::of(&file.stage)
+
+    /// Synchronize a file whose chunks are all staged, then queue it for verification.
+    fn complete(&self, file: Arc<StagedFile<'a>>) -> Result<()> {
+        let processing = self.resources.processing()?;
+        if let Some(source) = &file.source {
+            file.stage
+                .set_permissions(source.metadata()?.permissions())?;
+        }
+        file.stage.sync_all()?;
+        let identity = FileIdentity::of(&file.stage)?;
+        drop(processing);
+        lock(&self.synced).push((file, identity));
+        self.verify(self.lanes)
+    }
+
+    /// Verify the queued files once at least `minimum` of them can share the hash lanes.
+    fn verify(&self, minimum: usize) -> Result<()> {
+        if lock(&self.synced).len() < minimum {
+            return Ok(());
+        }
+        // Take files only once the hasher is free. Workers with a full queue wait here
+        // rather than opening more files, which bounds how many are open.
+        let mut hasher = lock(&self.hasher);
+        let mut synced = {
+            let mut synced = lock(&self.synced);
+            if synced.len() < minimum {
+                return Ok(());
+            }
+            std::mem::take(&mut *synced).into_iter()
+        };
+        let _processing = self.resources.processing()?;
+        hasher.run(
+            || {
+                Ok(synced.next().map(|(file, identity)| {
+                    let range = Range {
+                        file: Arc::clone(&file.stage),
+                        offset: 0,
+                        length: file.entry.asset.size,
+                    };
+                    ((file, identity), range)
+                }))
+            },
+            |(file, identity), digest| {
+                let asset = &file.entry.asset;
+                ensure!(
+                    digest == Some(asset.hash) && identity.length() == asset.size,
+                    "Final file checksum mismatch: {}",
+                    asset.name
+                );
+                let current = open_existing(&file.path)?.context("Staging file disappeared")?;
+                ensure!(
+                    FileIdentity::of(&file.stage)? == identity
+                        && FileIdentity::of(&current)? == identity,
+                    "Staging file changed while verifying: {}",
+                    asset.name
+                );
+                lock(&self.verified).insert(file.plan.entry, identity);
+                Ok(())
+            },
+        )
+    }
 }
 
 fn stage_all(
     api: &Api,
     root: &Path,
     plan: &Plan,
-    jobs: usize,
+    workers: Workers,
     quiet: bool,
 ) -> Result<HashMap<usize, FileIdentity>> {
-    let resources = Resources::new(jobs);
-    let control = RunContext::current().cancel;
     let bar = progress(plan.stage_bytes, "Staging verified data", quiet);
     bar.set_style(
         ProgressStyle::with_template(
@@ -907,56 +987,62 @@ fn stage_all(
         )
         .expect("static progress template"),
     );
-    let result = (|| -> Result<HashMap<usize, FileIdentity>> {
-        let mut verified = HashMap::new();
-        let mut ordered: Vec<_> = plan.changed.iter().collect();
-        // Large files supply enough work immediately, rather than leaving a
-        // serial multi-GiB tail when smaller files finish.
-        ordered.sort_by_key(|file| Reverse(plan.entries[file.entry].asset.size));
-        // Bound descriptors and admitted files independently of chunk count.
-        // Chunks are handed out one at a time: no unbounded per-chunk queue is built.
-        for batch in ordered.chunks(jobs) {
-            cancelled()?;
-            let active: Vec<_> = batch
-                .iter()
-                .map(|file| prepare_stage(root, &plan.entries[file.entry], file))
-                .collect::<Result<_>>()?;
-            let chunks = active.iter().flat_map(|file| {
-                (0..file.entry.asset.chunks.len()).map(move |index| (file, index))
-            });
-            parallel(jobs, chunks, |queue| {
-                let mut buffer = vec![0u8; CHUNK_BUFFER];
-                while let Some((file, index)) = queue.next() {
-                    let fetched = stage_chunk(api, file, index, &resources, &mut buffer)
-                        .with_context(|| {
-                            format!(
-                                "Staging {} chunk {index} (rerun the command to resume)",
-                                file.entry.asset.name
-                            )
-                        })?;
-                    let chunk = &file.entry.asset.chunks[index];
-                    control.completed(
-                        u64::from(chunk.size),
-                        matches!(file.plan.chunks[index].source, ChunkSource::Network),
-                        fetched,
-                    );
-                    bar.inc(u64::from(chunk.decoded_size));
+    let mut ordered: Vec<_> = plan.changed.iter().collect();
+    // Large files first, so their final checks do not all fall at the very end.
+    ordered.sort_by_key(|file| Reverse(plan.entries[file.entry].asset.size));
+    let stager = Stager {
+        root,
+        plan,
+        lanes: workers.lanes,
+        resources: Resources::new(workers.jobs),
+        pending: Mutex::new(Pending {
+            files: ordered.into_iter(),
+            current: None,
+        }),
+        synced: Mutex::new(Vec::new()),
+        hasher: Mutex::new(Hasher::new(workers.lanes)),
+        verified: Mutex::new(HashMap::with_capacity(plan.changed.len())),
+    };
+    let control = RunContext::current().cancel;
+    let result = parallel(workers.transfers, std::iter::repeat(()), |running| {
+        let mut buffers = Buffers::new();
+        // The endless iterator ends for every worker as soon as one of them fails.
+        while running.next().is_some()
+            && let Some((file, index)) = stager.next_chunk()?
+        {
+            if let Some(index) = index {
+                let fetched = stage_chunk(api, &file, index, &stager.resources, &mut buffers)
+                    .with_context(|| {
+                        format!(
+                            "Staging {} chunk {index} (rerun the command to resume)",
+                            file.entry.asset.name
+                        )
+                    })?;
+                let chunk = &file.entry.asset.chunks[index];
+                control.completed(
+                    u64::from(chunk.size),
+                    matches!(file.plan.chunks[index].source, ChunkSource::Network),
+                    fetched,
+                );
+                bar.inc(u64::from(chunk.decoded_size));
+                if file.remaining.fetch_sub(1, Ordering::AcqRel) > 1 {
+                    continue;
                 }
-                Ok(())
-            })?;
-            let finished = parallel_map(
-                jobs,
-                &active,
-                || (),
-                |(), file| Ok((file.plan.entry, finish_stage(file, &resources)?)),
-            )?;
-            verified.extend(finished);
-            // All producers and chunk jobs are joined before these files close.
+            }
+            stager.complete(file)?;
         }
-        Ok(verified)
-    })();
+        // Whoever completes a file comes through here afterwards, so none are missed.
+        if running.next().is_some() {
+            stager.verify(1)?;
+        }
+        Ok(())
+    });
     bar.finish_and_clear();
-    result
+    result?;
+    Ok(stager
+        .verified
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner))
 }
 
 pub fn apply(
@@ -977,7 +1063,7 @@ pub fn apply(
     let staged = RunContext::current()
         .cancel
         .staging(plan.download_bytes, || {
-            stage_all(api, root, plan, workers.jobs, quiet)
+            stage_all(api, root, plan, workers, quiet)
         })?;
     cancelled()?;
     // Detect a release change before committing any of the staged game files.
@@ -1155,7 +1241,7 @@ mod tests {
         }
 
         fn stage(&self, plan: &Plan) -> Result<HashMap<usize, FileIdentity>> {
-            stage_all(&Api::new().unwrap(), &self.0, plan, workers().jobs, true)
+            stage_all(&Api::new().unwrap(), &self.0, plan, workers(), true)
         }
 
         fn staged(&self, asset: &Asset) -> Vec<u8> {
@@ -1170,7 +1256,11 @@ mod tests {
     }
 
     fn workers() -> Workers {
-        Workers { jobs: 3, lanes: 5 }
+        Workers {
+            jobs: 3,
+            lanes: 5,
+            transfers: 6,
+        }
     }
 
     fn run(work: impl FnOnce()) {
