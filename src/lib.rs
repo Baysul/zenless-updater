@@ -10,6 +10,7 @@ macro_rules! notice {
 mod api;
 mod context;
 mod files;
+mod hashing;
 mod installed;
 mod manifest;
 #[cfg(test)]
@@ -22,6 +23,7 @@ pub use context::{Cancellation, DownloadProgress, ScanProgress};
 use context::{RunContext, cancelled};
 use serde::Serialize;
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -190,7 +192,6 @@ fn perform(
     let (branch, build) = api.latest()?;
     let (packages, entries, restored_groups) =
         load_entries(&api, &root, build, &branch.categories, &options, repair)?;
-    let installed = load_installed(&api, &root, &branch, &packages, local.version.as_deref())?;
     let voice_packs: Vec<_> = selected_voices(&packages)
         .into_iter()
         .map(str::to_owned)
@@ -202,13 +203,28 @@ fn perform(
         voice_packs: voice_packs.clone(),
     });
     cancelled()?;
-    let mut plan = updater::scan(
+    let (mut plan, layout) = updater::scan(
         &root,
         entries,
-        installed.as_ref().map(|s| s.assets.as_slice()),
         jobs,
         !options.terminal_progress,
+        |changed| {
+            let version = local.version.as_deref();
+            let layout = installed_layout(&api, &root, &branch, &packages, version, changed)?;
+            // Only a modifying run saves a fetched layout, which takes all of its assets.
+            Ok(layout.map(|layout| {
+                if modifies {
+                    layout
+                } else {
+                    layout.only(changed)
+                }
+            }))
+        },
     )?;
+    let previous = local.version.clone().zip(layout.and_then(|layout| {
+        let packages = layout.fetched?;
+        Some((packages, layout.assets))
+    }));
     let needs_update = local.version.as_deref() != Some(branch.tag.as_str())
         || !plan.changed.is_empty()
         || !local.problems.is_empty();
@@ -235,8 +251,8 @@ fn perform(
         progress(Progress::Applying);
         cancelled()?;
         ensure_game_closed()?;
-        if let Some(previous) = &installed {
-            installed::remember(&root, previous);
+        if let Some((version, (packages, assets))) = previous {
+            installed::remember(&root, &version, &packages, assets.iter());
         }
         let quiet = !options.terminal_progress;
         updater::apply(&api, &root, &plan, &branch.tag, jobs, quiet)?;
@@ -245,7 +261,9 @@ fn perform(
         }
         installed::remember(
             &root,
-            &installed::Snapshot::new(&branch.tag, &packages, &plan.entries),
+            &branch.tag,
+            &packages,
+            plan.entries.iter().map(|entry| &entry.asset),
         );
         Ok(())
     })
@@ -282,25 +300,31 @@ fn selected_voices(packages: &[manifest::Package]) -> Vec<&str> {
 
 /// Optional old layouts only identify candidate offsets. Scan and apply still hash
 /// the local bytes, and expired/unavailable official releases do not block updates.
-fn load_installed(
+fn installed_layout(
     api: &api::Api,
     root: &Path,
     branch: &manifest::Branch,
     packages: &[manifest::Package],
     version: Option<&str>,
-) -> Result<Option<installed::Snapshot>> {
+    changed: &HashSet<&str>,
+) -> Result<Option<installed::Layout>> {
     let Some(version) = version else {
         return Ok(None);
     };
-    match installed::load(root, version) {
-        Ok(Some(snapshot)) => return Ok(Some(snapshot)),
+    match installed::load(root, version, |name| changed.contains(name)) {
+        Ok(Some(assets)) => {
+            return Ok(Some(installed::Layout {
+                assets,
+                fetched: None,
+            }));
+        }
         Ok(None) => (),
         Err(error) => notice!("warning: ignoring installed manifest cache: {error:#}"),
     }
     if version == branch.tag {
         return Ok(None);
     }
-    let fetched = (|| -> Result<installed::Snapshot> {
+    let fetched = (|| -> Result<installed::Layout> {
         let old = api.build_at(branch, version)?;
         let packages: Vec<_> = old
             .manifests
@@ -311,11 +335,14 @@ fn load_installed(
                     .any(|new| new.matching_field == old.matching_field)
             })
             .collect();
-        let entries = api.entries(&packages)?;
-        Ok(installed::Snapshot::new(version, &packages, &entries))
+        let (packages, entries) = api.entries(packages)?;
+        Ok(installed::Layout {
+            assets: entries.into_iter().map(|entry| entry.asset).collect(),
+            fetched: Some(packages),
+        })
     })();
     match fetched {
-        Ok(snapshot) => Ok(Some(snapshot)),
+        Ok(layout) => Ok(Some(layout)),
         Err(error) => {
             crate::cancelled()?;
             notice!(
@@ -339,21 +366,14 @@ fn load_entries(
     Vec<updater::Group>,
 )> {
     if repair {
-        let recorded = updater::recorded_files(root)?;
-        let manifests = api.grouped_entries(&build.manifests)?;
-        let selection = updater::select_repair(
-            root,
-            manifests,
-            categories,
-            args.full,
-            &args.voice,
-            recorded.as_ref(),
-        )?;
+        let mut scope = updater::repair_scope(root, build.manifests, categories, &args.voice)?;
+        let manifests = api.grouped_entries(std::mem::take(&mut scope.packages))?;
+        let selection = updater::select_repair(root, &scope, manifests, args.full)?;
         Ok((selection.packages, selection.entries, selection.restored))
     } else {
         let packages =
             updater::select_packages(root, build.manifests, categories, args.full, &args.voice)?;
-        let entries = api.entries(&packages)?;
+        let (packages, entries) = api.entries(packages)?;
         Ok((packages, entries, Vec::new()))
     }
 }

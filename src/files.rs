@@ -1,4 +1,8 @@
-use crate::{cancelled, manifest::relative_path};
+use crate::{
+    cancelled,
+    hashing::{Md5, hex},
+    manifest::relative_path,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
@@ -110,16 +114,13 @@ pub fn try_reflink(_source: &File, _stage: &File) -> Result<bool> {
 
 /// Verify a range without allocating a complete decoded chunk or moving a shared cursor.
 pub fn matches_chunk(
-    file: Option<&File>,
-    offset: i64,
-    size: i64,
-    hash: &str,
+    file: &File,
+    offset: u64,
+    size: u64,
+    hash: &Md5,
     buffer: &mut [u8],
 ) -> Result<bool> {
     cancelled()?;
-    let Some(file) = file else { return Ok(false) };
-    let offset = u64::try_from(offset).context("Negative chunk offset")?;
-    let size = u64::try_from(size).context("Negative chunk size")?;
     let end = offset.checked_add(size).context("Chunk offset overflow")?;
     if file.metadata()?.len() < end {
         return Ok(false);
@@ -137,7 +138,7 @@ pub fn matches_chunk(
         digest.consume(&buffer[..count]);
         position += count as u64;
     }
-    Ok(format!("{:x}", digest.finalize()).eq_ignore_ascii_case(hash))
+    Ok(digest.finalize().0 == *hash)
 }
 
 // Refuse symlinks in every existing component, including the final file.
@@ -192,7 +193,7 @@ pub fn open_existing(path: &Path) -> Result<Option<File>> {
     }
 }
 
-pub fn hash_file(path: &Path) -> Result<String> {
+fn hash_file(path: &Path) -> Result<Md5> {
     let mut file = File::open(path)?;
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut hash = md5::Context::new();
@@ -204,23 +205,24 @@ pub fn hash_file(path: &Path) -> Result<String> {
         }
         hash.consume(&buffer[..read]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hash.finalize().0)
 }
 
-pub fn matches_file(path: &Path, size: i64, hash: &str) -> Result<bool> {
-    let size = u64::try_from(size).context("Negative file size")?;
+pub fn matches_file(path: &Path, size: u64, hash: &Md5) -> Result<bool> {
     Ok(match metadata(path)? {
-        Some(meta) if meta.len() == size => hash_file(path)?.eq_ignore_ascii_case(hash),
+        Some(meta) if meta.len() == size => hash_file(path)? == *hash,
         _ => false,
     })
 }
 
-pub fn stage_path(root: &Path, name: &str, hash: &str) -> Result<PathBuf> {
+pub fn stage_path(root: &Path, name: &str, hash: &Md5) -> Result<PathBuf> {
     safe_path(
         root,
-        &PathBuf::from(STATE)
-            .join("staging")
-            .join(format!("{:x}-{hash}", md5::compute(name))),
+        &PathBuf::from(STATE).join("staging").join(format!(
+            "{:x}-{}",
+            md5::compute(name),
+            hex(hash)
+        )),
     )
 }
 

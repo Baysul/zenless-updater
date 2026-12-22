@@ -1,18 +1,14 @@
 use crate::{
     cancelled,
     context::parallel_map,
-    manifest::{Branch, Chunk, Download, Entry, Manifest, Package, valid_hash, validate_entries},
+    hashing::{Md5, parse},
+    manifest::{Branch, Chunk, Download, Entry, Package, decode_entries, validate_entries},
     transfer::{self, Resources},
 };
 use anyhow::{Context, Result, ensure};
-use prost::Message;
 use reqwest::{Url, blocking::Client};
 use serde::{Deserialize, de::DeserializeOwned};
-use std::{
-    fs::File,
-    io::{Cursor, Read},
-    time::Duration,
-};
+use std::{fs::File, io::Read, time::Duration};
 
 const API: &str = "https://sg-hyp-api.hoyoverse.com/hyp/hyp-connect/api/getGameBranches";
 /// Manifests are small, so fetching them is limited by latency rather than bandwidth.
@@ -70,7 +66,7 @@ impl Api {
             .query(query)
             .send()?
             .error_for_status()?;
-        let body = read_bounded(response, 8 * 1024 * 1024)?;
+        let body = read_bounded(response, 8 * 1024 * 1024, 0)?;
         let envelope: Envelope<T> =
             serde_json::from_slice(&body).context("Invalid HoYo API response")?;
         ensure!(
@@ -127,17 +123,22 @@ impl Api {
         Ok(build)
     }
 
-    pub fn bytes(
-        &self,
-        download: &Download,
-        name: &str,
-        compressed_size: u64,
-        decoded_size: u64,
-        decoded_hash: &str,
-        compressed_hash: &str,
-    ) -> Result<Vec<u8>> {
-        ensure!(valid_hash(decoded_hash), "Invalid download checksum");
-        let url = download_url(download, name)?;
+    fn manifest(&self, package: &Package) -> Result<Vec<u8>> {
+        let (download, meta) = (&package.manifest_download, &package.manifest);
+        ensure!(
+            meta.id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "Invalid manifest ID"
+        );
+        let compressed_size = meta.compressed_size.parse::<u64>()?;
+        let decoded_size = meta.uncompressed_size.parse::<u64>()?;
+        ensure!(
+            compressed_size <= 64 * 1024 * 1024 && decoded_size <= 128 * 1024 * 1024,
+            "Manifest exceeds safety limit"
+        );
+        let hash = parse(&meta.checksum).context("Invalid download checksum")?;
+        let url = download_url(download, &meta.id)?;
         let mut last = None;
         for _ in 0..3 {
             cancelled()?;
@@ -148,18 +149,16 @@ impl Api {
                     "Unexpected download status: {}",
                     response.status()
                 );
-                let compressed = read_bounded(response, compressed_size)?;
+                let compressed = read_bounded(response, compressed_size, compressed_size)?;
                 ensure!(
                     compressed.len() as u64 == compressed_size,
                     "Compressed download size mismatch"
                 );
-                if !compressed_hash.is_empty() {
-                    verify_hash(&compressed, compressed_hash)?;
-                }
                 let decoded = match download.compression {
                     0 => compressed,
                     1 => read_bounded(
-                        zstd::stream::read::Decoder::new(Cursor::new(compressed))?,
+                        zstd::stream::read::Decoder::with_buffer(compressed.as_slice())?,
+                        decoded_size,
                         decoded_size,
                     )?,
                     _ => unreachable!(),
@@ -168,7 +167,7 @@ impl Api {
                     decoded.len() as u64 == decoded_size,
                     "Decompressed download size mismatch"
                 );
-                verify_hash(&decoded, decoded_hash)?;
+                verify_hash(&decoded, &hash)?;
                 Ok(decoded)
             })();
             match result {
@@ -177,7 +176,7 @@ impl Api {
             }
         }
         Err(last.context("Download failed")?)
-            .with_context(|| format!("Downloading {name} after 3 attempts"))
+            .with_context(|| format!("Downloading {} after 3 attempts", meta.id))
     }
 
     /// Bounded, verified writes directly to the unpublished staging file. A retry
@@ -190,7 +189,6 @@ impl Api {
         resources: &Resources,
         buffer: &mut [u8],
     ) -> Result<()> {
-        ensure!(valid_hash(&chunk.hash), "Invalid download checksum");
         let url = download_url(download, &chunk.name)?;
         let _memory = resources.transfer_memory(chunk, download.compression == 1)?;
         let mut last = None;
@@ -206,7 +204,7 @@ impl Api {
                 );
                 if let Some(size) = response.content_length() {
                     ensure!(
-                        size == u64::try_from(chunk.size)?,
+                        size == u64::from(chunk.size),
                         "Compressed download size mismatch"
                     );
                 }
@@ -228,59 +226,26 @@ impl Api {
             .with_context(|| format!("Downloading {} after 3 attempts", chunk.name))
     }
 
-    fn package_entries(&self, package: &Package) -> Result<Vec<Entry>> {
-        let meta = &package.manifest;
-        ensure!(
-            meta.id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-            "Invalid manifest ID"
-        );
-        let compressed = meta.compressed_size.parse::<u64>()?;
-        let uncompressed = meta.uncompressed_size.parse::<u64>()?;
-        ensure!(
-            compressed <= 64 * 1024 * 1024 && uncompressed <= 128 * 1024 * 1024,
-            "Manifest exceeds safety limit"
-        );
-        let bytes = self.bytes(
-            &package.manifest_download,
-            &meta.id,
-            compressed,
-            uncompressed,
-            &meta.checksum,
-            "",
-        )?;
-        let manifest = Manifest::decode(bytes.as_slice()).context("Invalid Sophon protobuf")?;
-        Ok(manifest
-            .assets
-            .into_iter()
-            .filter(|asset| !["config.ini", "pkg_version"].contains(&asset.name.as_str()))
-            .map(|asset| Entry {
-                asset,
-                download: package.chunk_download.clone(),
-            })
-            .collect())
-    }
-
     /// Download every manifest, keeping each package association for repair selection.
-    pub fn grouped_entries(&self, packages: &[Package]) -> Result<Vec<(Package, Vec<Entry>)>> {
+    pub fn grouped_entries(&self, packages: Vec<Package>) -> Result<Vec<(Package, Vec<Entry>)>> {
         let groups = parallel_map(
             MANIFEST_REQUESTS,
-            packages,
+            &packages,
             || (),
-            |(), package| self.package_entries(package),
+            |(), package| {
+                decode_entries(self.manifest(package)?, &package.chunk_download)
+                    .with_context(|| format!("Reading manifest {}", package.matching_field))
+            },
         )?;
-        Ok(packages.iter().cloned().zip(groups).collect())
+        Ok(packages.into_iter().zip(groups).collect())
     }
 
-    pub fn entries(&self, packages: &[Package]) -> Result<Vec<Entry>> {
-        let mut entries: Vec<_> = self
-            .grouped_entries(packages)?
-            .into_iter()
-            .flat_map(|(_, entries)| entries)
-            .collect();
+    pub fn entries(&self, packages: Vec<Package>) -> Result<(Vec<Package>, Vec<Entry>)> {
+        let (packages, groups): (Vec<_>, Vec<_>) =
+            self.grouped_entries(packages)?.into_iter().unzip();
+        let mut entries: Vec<_> = groups.into_iter().flatten().collect();
         validate_entries(&mut entries)?;
-        Ok(entries)
+        Ok((packages, entries))
     }
 }
 
@@ -317,8 +282,10 @@ fn download_url(download: &Download, name: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+fn read_bounded(reader: impl Read, limit: u64, expected: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
+    // One spare byte lets an exact read reach the end without growing the buffer.
+    bytes.try_reserve_exact(usize::try_from(expected)? + 1)?;
     reader.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= limit,
@@ -327,11 +294,8 @@ fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn verify_hash(bytes: &[u8], expected: &str) -> Result<()> {
-    ensure!(
-        format!("{:x}", md5::compute(bytes)).eq_ignore_ascii_case(expected),
-        "MD5 mismatch"
-    );
+fn verify_hash(bytes: &[u8], expected: &Md5) -> Result<()> {
+    ensure!(md5::compute(bytes).0 == *expected, "MD5 mismatch");
     Ok(())
 }
 

@@ -7,6 +7,8 @@ use crate::{
         matches_file, metadata, open_existing, open_stage, safe_path, stage_path, sync_parent,
         try_reflink,
     },
+    hashing::{Md5, hex},
+    installed::Layout,
     manifest::{Asset, Category, Chunk, Entry, Package, validate_entries},
     transfer::{self, Resources},
 };
@@ -14,10 +16,12 @@ use anyhow::{Context, Result, ensure};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 /// Language code, audio folder, and the name used by the official launcher.
@@ -230,7 +234,7 @@ struct RecordedFile {
 }
 
 /// Files the official launcher, or a previous run, recorded as installed.
-pub fn recorded_files(root: &Path) -> Result<Option<HashSet<String>>> {
+fn recorded_files(root: &Path) -> Result<Option<HashSet<String>>> {
     let Some(file) = open_existing(&game_path(root, "pkg_version")?)? else {
         return Ok(None);
     };
@@ -301,17 +305,22 @@ fn group_evidence(
     Ok(Evidence::Absent)
 }
 
-/// Repair keeps base categories, then adds any optional group or voice pack that local
-/// records or leftover files mark as installed, so wholly deleted groups come back.
-pub fn select_repair(
+/// What repair may restore, decided from local records before any manifest is fetched.
+pub struct RepairScope {
+    /// Official packages that could be selected. The rest never need their manifests.
+    pub packages: Vec<Package>,
+    base: HashSet<String>,
+    recorded: Option<HashSet<String>>,
+}
+
+pub fn repair_scope(
     root: &Path,
-    packages: Vec<(Package, Vec<Entry>)>,
+    packages: Vec<Package>,
     categories: &[Category],
-    full: bool,
     voices: &[String],
-    recorded: Option<&HashSet<String>>,
-) -> Result<Selection> {
-    let base: HashSet<&str> = categories
+) -> Result<RepairScope> {
+    let recorded = recorded_files(root)?;
+    let base = categories
         .iter()
         .filter(|category| {
             category
@@ -319,19 +328,19 @@ pub fn select_repair(
                 .iter()
                 .any(|scenario| scenario == "CATEGORY_SCENARIO_BASE")
         })
-        .map(|category| category.matching_field.as_str())
+        .map(|category| category.matching_field.clone())
         .collect();
     for category in categories {
         ensure!(
             packages
                 .iter()
-                .any(|(package, _)| package.category_id == category.id),
+                .any(|package| package.category_id == category.id),
             "Missing official category {}",
             category.id
         );
     }
     let wanted = if voices.is_empty() {
-        repairable_voices(root, recorded)?
+        repairable_voices(root, recorded.as_ref())?
     } else {
         voices.iter().cloned().collect()
     };
@@ -348,49 +357,60 @@ pub fn select_repair(
             "No official voice manifest for {voice}"
         );
     }
+    let packages = packages
+        .into_iter()
+        .filter(|package| {
+            let field = package.matching_field.as_str();
+            allowed.contains(field)
+                && voice_category(field).is_none_or(|(language, _)| wanted.contains(language))
+        })
+        .collect();
+    Ok(RepairScope {
+        packages,
+        base,
+        recorded,
+    })
+}
+
+/// Repair keeps base categories, then adds any optional group or voice pack that local
+/// records or leftover files mark as installed, so wholly deleted groups come back.
+pub fn select_repair(
+    root: &Path,
+    scope: &RepairScope,
+    packages: Vec<(Package, Vec<Entry>)>,
+    full: bool,
+) -> Result<Selection> {
     let mut selected = Vec::new();
+    let mut entries = Vec::new();
     let mut restored = Vec::new();
-    for (package, entries) in packages {
-        let field = package.matching_field.clone();
-        if !allowed.contains(field.as_str()) {
-            continue;
-        }
+    for (package, group) in packages {
+        let field = package.matching_field.as_str();
         let evidence = if field == "game" {
             Evidence::Present
         } else {
-            group_evidence(root, &entries, recorded)?
+            group_evidence(root, &group, scope.recorded.as_ref())?
         };
-        let installable = full
+        let required = full
             || field == "game"
-            || base.contains(field.as_str())
-            || evidence != Evidence::Absent;
-        let required = match voice_category(&field) {
-            Some((language, None)) => wanted.contains(language),
-            Some((language, Some(_))) => wanted.contains(language) && installable,
-            None => installable,
-        };
+            || scope.base.contains(field)
+            || evidence != Evidence::Absent
+            || matches!(voice_category(field), Some((_, None)));
         if !required {
             continue;
         }
-        if field != "game" && evidence != Evidence::Present {
+        if evidence != Evidence::Present {
             restored.push(Group {
-                name: field,
-                files: entries.len(),
-                bytes: entries
-                    .iter()
-                    .map(|entry| u64::try_from(entry.asset.size).unwrap_or(0))
-                    .sum(),
+                name: field.to_owned(),
+                files: group.len(),
+                bytes: group.iter().map(|entry| entry.asset.size).sum(),
             });
         }
-        selected.push((package, entries));
+        entries.extend(group);
+        selected.push(package);
     }
-    let mut entries: Vec<Entry> = selected
-        .iter()
-        .flat_map(|(_, entries)| entries.iter().cloned())
-        .collect();
     validate_entries(&mut entries)?;
     Ok(Selection {
-        packages: selected.into_iter().map(|(package, _)| package).collect(),
+        packages: selected,
         entries,
         restored,
     })
@@ -407,13 +427,13 @@ pub struct Change {
 #[derive(Clone, Copy)]
 pub enum ChunkSource {
     Stage,
-    Original(i64),
+    Original(u64),
     Network,
 }
 
 pub struct ChunkPlan {
     pub source: ChunkSource,
-    pub old_offset: Option<i64>,
+    pub old_offset: Option<u64>,
 }
 
 pub struct FilePlan {
@@ -446,136 +466,189 @@ pub fn progress(total: u64, message: &str, quiet: bool) -> ProgressBar {
     bar
 }
 
-fn locate_chunk(
-    stage: Option<&File>,
-    source: Option<&File>,
-    chunk: &Chunk,
-    old_offset: Option<i64>,
-    buffer: &mut [u8],
-) -> Result<ChunkSource> {
-    if matches_chunk(stage, chunk.offset, chunk.decoded_size, &chunk.hash, buffer)? {
-        Ok(ChunkSource::Stage)
-    } else if let Some(offset) = old_offset
-        && offset != chunk.offset
-        && matches_chunk(source, offset, chunk.decoded_size, &chunk.hash, buffer)?
-    {
-        Ok(ChunkSource::Original(offset))
-    } else if matches_chunk(
-        source,
-        chunk.offset,
-        chunk.decoded_size,
-        &chunk.hash,
-        buffer,
-    )? {
-        Ok(ChunkSource::Original(chunk.offset))
-    } else {
-        Ok(ChunkSource::Network)
-    }
-}
-
-fn installed_size(entries: &[Entry]) -> Result<u64> {
-    entries.iter().try_fold(0u64, |total, entry| {
-        total
-            .checked_add(u64::try_from(entry.asset.size).context("Negative file size")?)
-            .context("Selected installation size overflow")
+/// Compare every file with its official size and checksum. `report` receives each entry's index and whether the installed file matches.
+fn compare_files(
+    root: &Path,
+    entries: &[Entry],
+    jobs: usize,
+    report: impl Fn(usize, bool) -> Result<()> + Sync,
+) -> Result<()> {
+    parallel(jobs, entries.iter().enumerate(), |queue| {
+        while let Some((index, entry)) = queue.next() {
+            cancelled()?;
+            let asset = &entry.asset;
+            let path = game_path(root, &asset.name)?;
+            report(index, matches_file(&path, asset.size, &asset.hash)?)?;
+        }
+        Ok(())
     })
 }
 
+/// Find a verified local source for a chunk: the stage first, then the offset the
+/// installed release used, then the same offset in the installed file.
+fn locate_chunk(
+    stage: Option<&File>,
+    original: Option<&File>,
+    chunk: &Chunk,
+    old_offset: Option<u64>,
+    buffer: &mut [u8],
+) -> Result<ChunkSource> {
+    let mut matches = |file: Option<&File>, offset: u64| match file {
+        Some(file) => {
+            let size = u64::from(chunk.decoded_size);
+            matches_chunk(file, offset, size, &chunk.hash, buffer)
+        }
+        None => Ok(false),
+    };
+    if matches(stage, chunk.offset)? {
+        return Ok(ChunkSource::Stage);
+    }
+    if let Some(offset) = old_offset
+        && offset != chunk.offset
+        && matches(original, offset)?
+    {
+        return Ok(ChunkSource::Original(offset));
+    }
+    if matches(original, chunk.offset)? {
+        return Ok(ChunkSource::Original(chunk.offset));
+    }
+    Ok(ChunkSource::Network)
+}
+
+fn plan_file(
+    root: &Path,
+    index: usize,
+    asset: &Asset,
+    old: Option<&Asset>,
+    buffer: &mut [u8],
+) -> Result<(FilePlan, Change)> {
+    let original = open_existing(&game_path(root, &asset.name)?)?;
+    let stage = open_existing(&stage_path(root, &asset.name, &asset.hash)?)?;
+    let source_identity = identity(original.as_ref())?;
+    let stage_identity = identity(stage.as_ref())?;
+    let mut old_chunks: HashMap<(Md5, u32), u64> = HashMap::new();
+    for chunk in old.into_iter().flat_map(|old| &old.chunks) {
+        old_chunks
+            .entry((chunk.hash, chunk.decoded_size))
+            .or_insert(chunk.offset);
+    }
+    let old_offsets: Vec<_> = asset
+        .chunks
+        .iter()
+        .map(|chunk| old_chunks.get(&(chunk.hash, chunk.decoded_size)).copied())
+        .collect();
+    let sources = asset
+        .chunks
+        .iter()
+        .zip(&old_offsets)
+        .map(|(chunk, old)| locate_chunk(stage.as_ref(), original.as_ref(), chunk, *old, buffer))
+        .collect::<Result<Vec<_>>>()?;
+    let download_bytes = asset
+        .chunks
+        .iter()
+        .zip(&sources)
+        .filter(|(_, source)| matches!(source, ChunkSource::Network))
+        .map(|(chunk, _)| u64::from(chunk.size))
+        .sum();
+    Ok((
+        FilePlan {
+            entry: index,
+            chunks: sources
+                .into_iter()
+                .zip(old_offsets)
+                .map(|(source, old_offset)| ChunkPlan { source, old_offset })
+                .collect(),
+            source_identity,
+            stage_identity,
+        },
+        Change {
+            path: asset.name.clone(),
+            missing: original.is_none(),
+            size: asset.size,
+            download_bytes,
+        },
+    ))
+}
+
+/// Compare the installation with `entries` and plan every changed file. `old_layout` is
+/// asked for the installed release's layout only when a changed file could reuse it.
 pub fn scan(
     root: &Path,
     entries: Vec<Entry>,
-    installed: Option<&[Asset]>,
     jobs: usize,
     quiet: bool,
-) -> Result<Plan> {
-    let old_assets: HashMap<_, _> = installed
-        .unwrap_or_default()
-        .iter()
-        .map(|asset| (asset.name.as_str(), asset))
-        .collect();
-    let total_bytes = installed_size(&entries)?;
+    old_layout: impl FnOnce(&HashSet<&str>) -> Result<Option<Layout>>,
+) -> Result<(Plan, Option<Layout>)> {
+    let total_bytes = entries.iter().try_fold(0u64, |total, entry| {
+        total
+            .checked_add(entry.asset.size)
+            .context("Selected installation size overflow")
+    })?;
     let bar = progress(entries.len() as u64, "Checking files", quiet);
     let control = RunContext::current().cancel;
-    let indices: Vec<usize> = (0..entries.len()).collect();
-    let scan = || -> Result<Vec<Option<(FilePlan, Change)>>> {
-        parallel_map(
-            jobs,
-            &indices,
-            || vec![0u8; CHUNK_BUFFER],
-            |buffer, &index| {
-                let asset = &entries[index].asset;
-                let path = game_path(root, &asset.name)?;
-                let change = if matches_file(&path, asset.size, &asset.hash)? {
-                    None
-                } else {
-                    let existing = open_existing(&path)?;
-                    let stage = open_existing(&stage_path(root, &asset.name, &asset.hash)?)?;
-                    let source_identity = identity(existing.as_ref())?;
-                    let stage_identity = identity(stage.as_ref())?;
-                    let mut old_chunks = HashMap::new();
-                    if let Some(old) = old_assets.get(asset.name.as_str()) {
-                        for chunk in &old.chunks {
-                            old_chunks
-                                .entry((chunk.hash.to_ascii_lowercase(), chunk.decoded_size))
-                                .or_insert(chunk.offset);
-                        }
-                    }
-                    let mut chunks = Vec::with_capacity(asset.chunks.len());
-                    let mut download_bytes = 0u64;
-                    for chunk in &asset.chunks {
-                        let old_offset = old_chunks
-                            .get(&(chunk.hash.to_ascii_lowercase(), chunk.decoded_size))
-                            .copied();
-                        let source = locate_chunk(
-                            stage.as_ref(),
-                            existing.as_ref(),
-                            chunk,
-                            old_offset,
-                            buffer,
-                        )?;
-                        if matches!(source, ChunkSource::Network) {
-                            download_bytes +=
-                                u64::try_from(chunk.size).context("Negative chunk size")?;
-                        }
-                        chunks.push(ChunkPlan { source, old_offset });
-                    }
-                    Some((
-                        FilePlan {
-                            entry: index,
-                            chunks,
-                            source_identity,
-                            stage_identity,
-                        },
-                        Change {
-                            path: asset.name.clone(),
-                            missing: existing.is_none(),
-                            size: u64::try_from(asset.size).context("Negative file size")?,
-                            download_bytes,
-                        },
-                    ))
-                };
-                bar.inc(1);
-                control.scanned(u64::try_from(asset.size)?);
-                Ok(change)
-            },
-        )
+    let finished = |index: usize| {
+        bar.inc(1);
+        control.scanned(entries[index].asset.size);
     };
-    let result = control.scanning(total_bytes, scan);
+    let result = control.scanning(total_bytes, || {
+        let changed = Mutex::new(Vec::new());
+        compare_files(root, &entries, jobs, |index, matches| {
+            if matches {
+                finished(index);
+            } else {
+                changed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(index);
+            }
+            Ok(())
+        })?;
+        let mut changed = changed.into_inner().unwrap_or_else(PoisonError::into_inner);
+        changed.sort_unstable();
+        let mut existing = HashSet::new();
+        for index in &changed {
+            cancelled()?;
+            let name = entries[*index].asset.name.as_str();
+            if metadata(&game_path(root, name)?)?.is_some() {
+                existing.insert(name);
+            }
+        }
+        let layout = if existing.is_empty() {
+            None
+        } else {
+            old_layout(&existing)?
+        };
+        let old_assets: HashMap<_, _> = layout
+            .iter()
+            .flat_map(|layout| &layout.assets)
+            .map(|asset| (asset.name.as_str(), asset))
+            .collect();
+        let planned = parallel_map(
+            jobs,
+            &changed,
+            || vec![0u8; CHUNK_BUFFER],
+            |buffer, index| {
+                let asset = &entries[*index].asset;
+                let old = old_assets.get(asset.name.as_str()).copied();
+                let plan = plan_file(root, *index, asset, old, buffer)?;
+                finished(*index);
+                Ok(plan)
+            },
+        )?;
+        Ok::<_, anyhow::Error>((planned, layout))
+    });
     bar.finish_and_clear();
-    let mut changes = Vec::new();
-    let mut files = Vec::new();
-    for (file, change) in result?.into_iter().flatten() {
-        files.push(file);
-        changes.push(change);
-    }
-    Ok(Plan {
+    let (planned, layout) = result?;
+    let (files, changes): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
+    let plan = Plan {
         download_bytes: changes.iter().map(|c| c.download_bytes).sum(),
         stage_bytes: changes.iter().map(|c| c.size).sum(),
         total_bytes,
         entries,
         changed: files,
         changes,
-    })
+    };
+    Ok((plan, layout))
 }
 
 // Hold the persistent, original updater lock across planning when it exists.
@@ -630,27 +703,22 @@ struct StagedFile<'a> {
     source_unchanged: bool,
 }
 
-fn should_reflink(entry: &Entry, plan: &FilePlan, source_size: u64) -> Result<bool> {
+fn should_reflink(entry: &Entry, plan: &FilePlan, source_size: u64) -> bool {
     let reusable =
         entry
             .asset
             .chunks
             .iter()
             .zip(&plan.chunks)
-            .try_fold(0u64, |bytes, (chunk, planned)| {
-                if matches!(planned.source, ChunkSource::Original(offset) if offset == chunk.offset)
-                {
-                    bytes
-                        .checked_add(u64::try_from(chunk.decoded_size)?)
-                        .context("Reusable chunk size overflow")
-                } else {
-                    Ok(bytes)
-                }
-            })?;
-    let clone_size = source_size.max(u64::try_from(entry.asset.size)?);
+            .filter(|(chunk, planned)| {
+                matches!(planned.source, ChunkSource::Original(offset) if offset == chunk.offset)
+            })
+            .map(|(chunk, _)| u64::from(chunk.decoded_size))
+            .sum::<u64>();
+    let clone_size = source_size.max(entry.asset.size);
     // A conservative starting policy, not a measured optimum: amortize clone
     // setup, and avoid seeding mostly overwritten or immediately discarded data.
-    Ok(reusable >= 1024 * 1024 && reusable >= clone_size.div_ceil(2))
+    reusable >= 1024 * 1024 && reusable >= clone_size.div_ceil(2)
 }
 
 fn prepare_stage<'a>(root: &Path, entry: &'a Entry, plan: &'a FilePlan) -> Result<StagedFile<'a>> {
@@ -669,7 +737,7 @@ fn prepare_stage<'a>(root: &Path, entry: &'a Entry, plan: &'a FilePlan) -> Resul
         }
     } else if let Some(source) = &source
         && source_unchanged
-        && should_reflink(entry, plan, source.metadata()?.len())?
+        && should_reflink(entry, plan, source.metadata()?.len())
         && try_reflink(source, &stage)
             .with_context(|| format!("Preparing reflink stage for {}", asset.name))?
     {
@@ -679,9 +747,8 @@ fn prepare_stage<'a>(root: &Path, entry: &'a Entry, plan: &'a FilePlan) -> Resul
     };
     // Clone the empty stage before sizing it: an unaligned source EOF can make
     // FICLONE fail if the destination was already extended beyond that EOF.
-    let size = u64::try_from(asset.size).context("Negative file size")?;
-    if stage.metadata()?.len() != size {
-        stage.set_len(size)?;
+    if stage.metadata()?.len() != asset.size {
+        stage.set_len(asset.size)?;
     }
     Ok(StagedFile {
         entry,
@@ -716,9 +783,9 @@ fn stage_chunk(
     if check_stage {
         let _disk = resources.disk()?;
         if matches_chunk(
-            Some(&file.stage),
+            &file.stage,
             chunk.offset,
-            chunk.decoded_size,
+            u64::from(chunk.decoded_size),
             &chunk.hash,
             buffer,
         )? {
@@ -793,7 +860,7 @@ fn stage_all(
         let mut ordered: Vec<_> = plan.changed.iter().collect();
         // Large files supply enough work immediately, rather than leaving a
         // serial multi-GiB tail when smaller files finish.
-        ordered.sort_by_key(|file| std::cmp::Reverse(plan.entries[file.entry].asset.size));
+        ordered.sort_by_key(|file| Reverse(plan.entries[file.entry].asset.size));
         // Bound descriptors and admitted files independently of chunk count.
         // Chunks are handed out one at a time: no unbounded per-chunk queue is built.
         for batch in ordered.chunks(jobs) {
@@ -817,11 +884,11 @@ fn stage_all(
                         })?;
                     let chunk = &file.entry.asset.chunks[index];
                     control.completed(
-                        u64::try_from(chunk.size)?,
+                        u64::from(chunk.size),
                         matches!(file.plan.chunks[index].source, ChunkSource::Network),
                         fetched,
                     );
-                    bar.inc(u64::try_from(chunk.decoded_size)?);
+                    bar.inc(u64::from(chunk.decoded_size));
                 }
                 Ok(())
             })?;
@@ -895,18 +962,12 @@ pub fn apply(
     // Verify the entire selected installation, including previously unchanged files.
     let bar = progress(plan.entries.len() as u64, "Verifying installation", quiet);
     let control = RunContext::current().cancel;
-    let verify = || -> Result<()> {
-        parallel(jobs, plan.entries.iter(), |queue| {
-            while let Some(entry) = queue.next() {
-                let asset = &entry.asset;
-                ensure!(
-                    matches_file(&game_path(root, &asset.name)?, asset.size, &asset.hash)?,
-                    "Post-update integrity failure: {}",
-                    asset.name
-                );
-                bar.inc(1);
-                control.scanned(u64::try_from(asset.size)?);
-            }
+    let verify = || {
+        compare_files(root, &plan.entries, jobs, |index, matches| {
+            let asset = &plan.entries[index].asset;
+            ensure!(matches, "Post-update integrity failure: {}", asset.name);
+            bar.inc(1);
+            control.scanned(asset.size);
             Ok(())
         })
     };
@@ -943,7 +1004,7 @@ fn write_metadata(root: &Path, plan: &Plan, version: &str) -> Result<()> {
         }
         serde_json::to_writer(
             &mut package,
-            &serde_json::json!({"remoteName": asset.name, "md5": asset.hash, "fileSize": asset.size}),
+            &serde_json::json!({"remoteName": asset.name, "md5": hex(&asset.hash), "fileSize": asset.size}),
         )?;
         package.push(b'\n');
     }
@@ -1008,5 +1069,203 @@ fn push_missing(lines: &mut Vec<String>, values: &[(&str, &str)], done: &mut [bo
             lines.push(format!("{key}={value}"));
             done[index] = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Cancellation,
+        manifest::{Chunk, Download},
+    };
+    use std::sync::Arc;
+
+    const JOBS: usize = 3;
+
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("zenless-updater-{}-{name}", std::process::id()));
+            fs::create_dir_all(path.join(STATE).join("staging")).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) {
+            fs::write(self.0.join(name), bytes).unwrap();
+        }
+
+        fn scan(
+            &self,
+            entries: Vec<Entry>,
+            layout: impl FnOnce(&HashSet<&str>) -> Result<Option<Layout>>,
+        ) -> Plan {
+            scan(&self.0, entries, JOBS, true, layout).unwrap().0
+        }
+
+        fn stage(&self, plan: &Plan) -> Result<HashMap<usize, FileIdentity>> {
+            stage_all(&Api::new().unwrap(), &self.0, plan, JOBS, true)
+        }
+
+        fn staged(&self, asset: &Asset) -> Vec<u8> {
+            fs::read(stage_path(&self.0, &asset.name, &asset.hash).unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run(work: impl FnOnce()) {
+        RunContext::new(Cancellation::default(), false).enter(work);
+    }
+
+    fn block(seed: u8, length: usize) -> Vec<u8> {
+        (0..length)
+            .map(|i| (i * 31 + usize::from(seed) * 7919).to_le_bytes()[usize::from(seed) % 2])
+            .collect()
+    }
+
+    fn asset(name: &str, parts: &[&[u8]]) -> Asset {
+        let mut offset = 0;
+        let chunks = parts
+            .iter()
+            .map(|part| {
+                let size = u32::try_from(part.len()).unwrap();
+                let chunk = Chunk {
+                    name: "chunk".into(),
+                    hash: md5::compute(part).0,
+                    offset,
+                    size,
+                    decoded_size: size,
+                };
+                offset += u64::from(size);
+                chunk
+            })
+            .collect();
+        Asset {
+            name: name.to_owned(),
+            hash: md5::compute(parts.concat()).0,
+            size: offset,
+            chunks,
+        }
+    }
+
+    fn entry(asset: Asset) -> Entry {
+        // Refused before any connection, so a test that needs the network fails instead.
+        let download = Arc::new(Download {
+            url_prefix: "https://example.invalid/".into(),
+            url_suffix: String::new(),
+            compression: 0,
+            encryption: 0,
+        });
+        Entry { asset, download }
+    }
+
+    fn no_layout(_: &HashSet<&str>) -> Result<Option<Layout>> {
+        panic!("no existing file changed, so the old layout is useless")
+    }
+
+    #[test]
+    fn scan_reports_every_kind_of_damage_in_manifest_order() {
+        run(|| {
+            let root = Root::new("scan");
+            let data = block(1, 100_000);
+            let mut entries = Vec::new();
+            for index in 0..60 {
+                let name = format!("f{index:02}");
+                let mut installed = data[index..].to_vec();
+                entries.push(entry(asset(&name, &[&installed])));
+                match index {
+                    3 => installed[70_000] ^= 1,
+                    20 => installed.push(0),
+                    41 => drop(installed.pop()),
+                    50 => continue,
+                    _ => (),
+                }
+                root.write(&name, &installed);
+            }
+            entries.push(entry(asset("empty", &[])));
+            root.write("empty", b"");
+            let plan = root.scan(entries, |changed| {
+                assert_eq!(*changed, HashSet::from(["f03", "f20", "f41"]));
+                Ok(None)
+            });
+            let found: Vec<_> = plan
+                .changes
+                .iter()
+                .map(|change| (change.path.as_str(), change.missing, change.download_bytes))
+                .collect();
+            let size = |index: u64| 100_000 - index;
+            assert_eq!(
+                found,
+                [
+                    ("f03", false, size(3)),
+                    // Only a byte was added, so the original still supplies the chunk.
+                    ("f20", false, 0),
+                    ("f41", false, size(41)),
+                    ("f50", true, size(50)),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn staging_reuses_moved_chunks_resumes_and_finishes_every_file() {
+        run(|| {
+            let root = Root::new("stage");
+            let parts: Vec<_> = (0..6).map(|i| block(i, 90_000 + usize::from(i))).collect();
+            let part = |index: usize| parts[index].as_slice();
+            root.write("moved", &parts[..4].concat());
+            let old = asset("moved", &[part(0), part(1), part(2), part(3)]);
+            let moved = asset("moved", &[part(2), part(0), part(3), part(1)]);
+            // An interrupted stage holds one good chunk; the original holds the other.
+            let resumed = asset("resumed", &[part(4), part(5)]);
+            root.write("resumed", &[&vec![0; part(4).len()], part(5)].concat());
+            let stage = stage_path(&root.0, "resumed", &resumed.hash).unwrap();
+            fs::write(&stage, part(4)).unwrap();
+            let mut entries = vec![entry(moved), entry(resumed)];
+            entries.extend((0..20).map(|index| entry(asset(&format!("empty{index}"), &[]))));
+            // More files than jobs, each recoverable from its own damaged original.
+            for index in 0..40 {
+                let name = format!("many{index}");
+                root.write(&name, &[&part(0)[index..], b"tail"].concat());
+                entries.push(entry(asset(&name, &[&part(0)[index..]])));
+            }
+            let plan = root.scan(entries, |changed| {
+                assert!(changed.contains("moved"));
+                Ok(Some(Layout {
+                    assets: vec![old],
+                    fetched: None,
+                }))
+            });
+            assert_eq!((plan.changed.len(), plan.download_bytes), (62, 0));
+            let verified = root.stage(&plan).unwrap();
+            assert_eq!(verified.len(), 62);
+            for file in &plan.changed {
+                let asset = &plan.entries[file.entry].asset;
+                let staged = root.staged(asset);
+                assert_eq!(md5::compute(&staged).0, asset.hash, "{}", asset.name);
+                assert_eq!(staged.len() as u64, asset.size);
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_chunk_stops_staging_and_is_reported() {
+        run(|| {
+            let root = Root::new("fail");
+            let data = block(2, 50_000);
+            let entries = (0..30)
+                .map(|index| entry(asset(&format!("missing{index}"), &[&data[index..]])))
+                .collect();
+            let plan = root.scan(entries, no_layout);
+            let error = format!("{:#}", root.stage(&plan).err().unwrap());
+            assert!(error.contains("Non-official CDN URL refused"), "{error}");
+        });
     }
 }

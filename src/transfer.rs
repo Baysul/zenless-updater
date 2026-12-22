@@ -99,7 +99,7 @@ impl Resources {
 
     pub fn transfer_memory(&self, chunk: &Chunk, compressed: bool) -> Result<Permit<'_>> {
         let window = if compressed {
-            1usize << window_log(chunk)?
+            1usize << window_log(chunk)
         } else {
             0
         };
@@ -121,13 +121,8 @@ impl Resources {
     }
 }
 
-fn window_log(chunk: &Chunk) -> Result<u32> {
-    let size = u64::try_from(chunk.decoded_size).context("Negative decoded chunk size")?;
-    ensure!(
-        size > 0 && size <= 64 * 1024 * 1024,
-        "Invalid streaming chunk size"
-    );
-    Ok((size - 1).bit_width().max(10))
+fn window_log(chunk: &Chunk) -> u32 {
+    chunk.decoded_size.saturating_sub(1).bit_width().max(10)
 }
 
 /// Copy and verify simultaneously. A failed copy is speculative unpublished
@@ -136,13 +131,11 @@ pub fn copy_local(
     source: &File,
     target: &File,
     chunk: &Chunk,
-    source_offset: i64,
+    source_offset: u64,
     resources: &Resources,
     buffer: &mut [u8],
 ) -> Result<bool> {
-    let source_offset = u64::try_from(source_offset).context("Negative source offset")?;
-    let target_offset = u64::try_from(chunk.offset).context("Negative target offset")?;
-    let size = u64::try_from(chunk.decoded_size).context("Negative decoded chunk size")?;
+    let size = u64::from(chunk.decoded_size);
     if source.metadata()?.len()
         < source_offset
             .checked_add(size)
@@ -167,10 +160,10 @@ pub fn copy_local(
             let _processing = resources.processing()?;
             hash.consume(&buffer[..count]);
         }
-        resources.write(target, &buffer[..count], target_offset + position)?;
+        resources.write(target, &buffer[..count], chunk.offset + position)?;
         position += count as u64;
     }
-    Ok(format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&chunk.hash))
+    Ok(hash.finalize().0 == chunk.hash)
 }
 
 /// Network producers run outside the chunk pool. Each has exactly two recycled
@@ -200,21 +193,20 @@ pub fn stream(
             };
             let mut compressed = CheckedReader {
                 inner: reader,
-                expected: u64::try_from(chunk.size).context("Negative chunk size")?,
+                expected: u64::from(chunk.size),
                 count: 0,
-                hash: md5::Context::new(),
             };
             match compression {
                 0 => decoded(&mut compressed, chunk, target, resources, buffer)?,
                 1 => {
                     let input = BufReader::with_capacity(CHUNK_BUFFER, &mut compressed);
                     let mut decoder = zstd::stream::read::Decoder::with_buffer(input)?;
-                    decoder.window_log_max(window_log(chunk)?)?;
+                    decoder.window_log_max(window_log(chunk))?;
                     decoded(&mut decoder, chunk, target, resources, buffer)?;
                 }
                 _ => anyhow::bail!("Unknown Sophon compression {compression}"),
             }
-            compressed.finish(&chunk.compressed_hash)
+            compressed.finish()
         })();
         // `result`'s reader has dropped, disconnecting both channels on failures.
         // Join the real producer completion, including when decoding was rejected.
@@ -233,8 +225,7 @@ fn decoded(
     resources: &Resources,
     buffer: &mut [u8],
 ) -> Result<()> {
-    let size = u64::try_from(chunk.decoded_size).context("Negative decoded chunk size")?;
-    let offset = u64::try_from(chunk.offset).context("Negative chunk offset")?;
+    let size = u64::from(chunk.decoded_size);
     let mut position = 0u64;
     let mut hash = md5::Context::new();
     loop {
@@ -252,14 +243,11 @@ fn decoded(
         if count == 0 {
             break;
         }
-        resources.write(target, &buffer[..count], offset + position)?;
+        resources.write(target, &buffer[..count], chunk.offset + position)?;
         position += count as u64;
     }
     ensure!(position == size, "Decompressed download size mismatch");
-    ensure!(
-        format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&chunk.hash),
-        "MD5 mismatch"
-    );
+    ensure!(hash.finalize().0 == chunk.hash, "MD5 mismatch");
     Ok(())
 }
 
@@ -332,7 +320,6 @@ struct CheckedReader<R> {
     inner: R,
     expected: u64,
     count: u64,
-    hash: md5::Context,
 }
 
 impl<R: Read> Read for CheckedReader<R> {
@@ -344,13 +331,12 @@ impl<R: Read> Read for CheckedReader<R> {
             return Err(io::Error::other("Download exceeds declared size"));
         }
         self.count += count as u64;
-        self.hash.consume(&buffer[..count]);
         Ok(count)
     }
 }
 
 impl<R: Read> CheckedReader<R> {
-    fn finish(mut self, expected_hash: &str) -> Result<()> {
+    fn finish(mut self) -> Result<()> {
         ensure!(
             self.count == self.expected,
             "Compressed download size mismatch"
@@ -359,12 +345,6 @@ impl<R: Read> CheckedReader<R> {
             self.read(&mut [0u8; 1])? == 0,
             "Download exceeds declared size"
         );
-        if !expected_hash.is_empty() {
-            ensure!(
-                format!("{:x}", self.hash.finalize()).eq_ignore_ascii_case(expected_hash),
-                "Compressed MD5 mismatch"
-            );
-        }
         Ok(())
     }
 }
