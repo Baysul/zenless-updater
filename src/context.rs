@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 /// Verified compressed network bytes during staging. The estimate can change
@@ -47,6 +48,8 @@ impl Cancellation {
         self.0.cancelled.store(true, Ordering::Relaxed);
         // Pair with the waiter's mutex so it cannot miss the notification.
         let _ = self.set_paused(false);
+        // Outside the staging phase nothing can be paused, but a retry may be waiting.
+        self.0.wake.notify_all();
     }
 
     fn state(&self) -> MutexGuard<'_, Option<DownloadProgress>> {
@@ -122,6 +125,20 @@ impl Cancellation {
         self.check()
     }
 
+    /// Wait before repeating a failed request. Ends early, with an error, once the run is
+    /// cancelled or another worker fails.
+    pub(crate) fn wait(&self, delay: Duration) -> Result<()> {
+        let stopped =
+            || self.0.cancelled.load(Ordering::Relaxed) || self.0.failed.load(Ordering::Relaxed);
+        drop(
+            self.0
+                .wake
+                .wait_timeout_while(self.state(), delay, |_| !stopped())
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        self.checkpoint()
+    }
+
     fn worker_failed(&self) {
         self.0.failed.store(true, Ordering::Relaxed);
         // Pair with the waiter's mutex so it cannot miss the notification.
@@ -175,6 +192,7 @@ pub(crate) struct RunContext {
     terminal: bool,
     #[cfg(target_os = "linux")]
     pub reflink_notice: Arc<std::sync::Once>,
+    pub retry_notice: Arc<std::sync::Once>,
 }
 
 thread_local! {
@@ -195,6 +213,7 @@ impl RunContext {
             terminal,
             #[cfg(target_os = "linux")]
             reflink_notice: Arc::new(std::sync::Once::new()),
+            retry_notice: Arc::new(std::sync::Once::new()),
         }
     }
 

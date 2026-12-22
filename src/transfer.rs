@@ -220,7 +220,7 @@ pub fn stream(
 }
 
 /// Read until the buffer is full or the response ends.
-fn fill(response: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
+pub fn fill(response: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
     let mut filled = 0;
     while filled < buffer.len() {
         cancelled()?;
