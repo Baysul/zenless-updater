@@ -204,9 +204,14 @@ pub fn stage_path(root: &Path, name: &str, hash: &Md5) -> Result<PathBuf> {
     )
 }
 
+pub fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path)?
+        .sync_all()
+        .with_context(|| format!("Synchronizing {}", path.display()))
+}
+
 pub fn sync_parent(path: &Path) -> Result<()> {
-    File::open(path.parent().context("No parent directory")?)?.sync_all()?;
-    Ok(())
+    sync_directory(path.parent().context("No parent directory")?)
 }
 
 pub fn atomic_write(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {

@@ -4,7 +4,7 @@ use crate::{
     context::{RunContext, parallel, parallel_map},
     files::{
         FileIdentity, STATE, atomic_write, game_path, identity, matches_chunk, metadata,
-        open_existing, open_stage, safe_path, stage_path, sync_parent, try_reflink,
+        open_existing, open_stage, safe_path, stage_path, sync_directory, try_reflink,
     },
     hashing::{Hasher, Md5, Range, hex},
     installed::Layout,
@@ -17,7 +17,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -1068,7 +1068,7 @@ pub fn apply(
     cancelled()?;
     // Detect a release change before committing any of the staged game files.
     ensure!(
-        api.latest()?.0.tag == version,
+        api.branch()?.tag == version,
         "Official release changed while downloading; rerun the command"
     );
     // Reject stages modified after their joined whole-file verification before
@@ -1087,7 +1087,8 @@ pub fn apply(
     }
     crate::ensure_game_closed()?;
     // Every replacement is checksum-verified before ANY destination is replaced.
-    for file in &plan.changed {
+    let mut directories = BTreeSet::from([safe_path(root, &PathBuf::from(STATE).join("staging"))?]);
+    let replaced = plan.changed.iter().try_for_each(|file| -> Result<()> {
         cancelled()?;
         let asset = &plan.entries[file.entry].asset;
         let source = stage_path(root, &asset.name, &asset.hash)?;
@@ -1095,8 +1096,17 @@ pub fn apply(
         fs::create_dir_all(destination.parent().context("No destination directory")?)?;
         game_path(root, &asset.name)?;
         fs::rename(&source, &destination)?;
-        sync_parent(&destination)?;
-    }
+        directories.insert(destination.parent().context("No parent directory")?.into());
+        Ok(())
+    });
+    // One synchronization per directory makes all of its renames durable, also after an
+    // interruption: the next run sees finished files as correct and will not revisit them.
+    // A crash before this leaves each file whole, old or new, and the version unchanged.
+    let synchronized = directories
+        .iter()
+        .try_for_each(|directory| sync_directory(directory));
+    replaced?;
+    synchronized?;
     // Verify the entire selected installation, including previously unchanged files.
     let bar = progress(plan.entries.len() as u64, "Verifying installation", quiet);
     let control = RunContext::current().cancel;
