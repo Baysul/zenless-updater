@@ -7,6 +7,7 @@ use crate::{
         open_existing, open_stage, safe_path, stage_path, sync_directory, try_reflink,
     },
     hashing::{Hasher, Md5, Range, hex},
+    install,
     installed::Layout,
     manifest::{Asset, Category, Entry, Package, validate_entries},
     transfer::{self, Buffers, Resources},
@@ -20,6 +21,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -103,6 +105,11 @@ pub fn select_packages(
             })
             .collect()
     };
+    // Builds can also carry variants, such as "mini-en-us", that no category owns.
+    let official: HashSet<_> = categories
+        .iter()
+        .map(|category| category.matching_field.as_str())
+        .collect();
     let available: HashSet<_> = packages.iter().map(|p| p.matching_field.as_str()).collect();
     for voice in &wanted_voices {
         ensure!(
@@ -121,6 +128,9 @@ pub fn select_packages(
         .into_iter()
         .filter(|p| {
             let field = &p.matching_field;
+            if field != "game" && !official.contains(field.as_str()) {
+                return false;
+            }
             match voice_category(field) {
                 Some((language, None)) => wanted_voices.contains(language),
                 // The official service marks some of every language's groups as base.
@@ -158,7 +168,10 @@ pub fn installed_voices(root: &Path) -> Result<Vec<String>> {
 }
 
 /// Tell the game and the official launcher about installed languages. Only adds entries.
-pub fn record_voices(root: &Path, voices: &[String]) -> Result<()> {
+fn record_voices(root: &Path, voices: &[String]) -> Result<()> {
+    if voices.is_empty() {
+        return Ok(());
+    }
     for (list, short) in [(VOICE_LIST, false), (GAME_VOICE_LIST, true)] {
         let mut lines = read_voice_list(root, list)?;
         let before = lines.len();
@@ -444,6 +457,8 @@ pub struct FilePlan {
     pub chunks: Vec<ChunkPlan>,
     pub source_identity: Option<FileIdentity>,
     pub stage_identity: Option<FileIdentity>,
+    /// Another file shares the stage's data, so reusing it takes a copy.
+    pub stage_shared: bool,
 }
 
 pub struct Plan {
@@ -454,6 +469,8 @@ pub struct Plan {
     pub changes: Vec<Change>,
     pub download_bytes: u64,
     pub stage_bytes: u64,
+    /// Space that staging still needs: all changed files, less what is already staged.
+    pub space_bytes: u64,
     pub total_bytes: u64,
 }
 
@@ -583,6 +600,10 @@ fn plan_file(
     let stage = open_existing(&stage_path(root, &asset.name, &asset.hash)?)?.map(Arc::new);
     let source_identity = identity(original.as_deref())?;
     let stage_identity = identity(stage.as_deref())?;
+    let stage_shared = match &stage {
+        Some(stage) => stage.metadata()?.nlink() > 1,
+        None => false,
+    };
     let mut old_chunks: HashMap<(Md5, u32), u64> = HashMap::new();
     for chunk in old.into_iter().flat_map(|old| &old.chunks) {
         old_chunks
@@ -618,6 +639,7 @@ fn plan_file(
                 .collect(),
             source_identity,
             stage_identity,
+            stage_shared,
         },
         Change {
             path: asset.name.clone(),
@@ -697,9 +719,18 @@ pub fn scan(
     bar.finish_and_clear();
     let (planned, intact, layout) = result?;
     let (files, changes): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
+    let reused: u64 = files
+        .iter()
+        .filter(|file| !file.stage_shared)
+        .flat_map(|file| entries[file.entry].asset.chunks.iter().zip(&file.chunks))
+        .filter(|(_, planned)| matches!(planned.source, ChunkSource::Stage))
+        .map(|(chunk, _)| u64::from(chunk.decoded_size))
+        .sum();
+    let stage_bytes: u64 = changes.iter().map(|c| c.size).sum();
     let plan = Plan {
         download_bytes: changes.iter().map(|c| c.download_bytes).sum(),
-        stage_bytes: changes.iter().map(|c| c.size).sum(),
+        stage_bytes,
+        space_bytes: stage_bytes - reused,
         total_bytes,
         entries,
         changed: files,
@@ -841,9 +872,13 @@ fn stage_chunk(
         StageContents::Empty => false,
         // A clone is unverified: hash every target range before leaving it alone.
         StageContents::Cloned => true,
-        StageContents::Resumed { unchanged } => {
-            !unchanged || matches!(planned.source, ChunkSource::Stage)
+        // Planning has just hashed this chunk, and the finished file is hashed again.
+        StageContents::Resumed { unchanged: true }
+            if matches!(planned.source, ChunkSource::Stage) =>
+        {
+            return Ok(false);
         }
+        StageContents::Resumed { unchanged } => !unchanged,
     };
     if check_stage {
         let _processing = resources.processing()?;
@@ -1085,32 +1120,63 @@ fn verify_installed(root: &Path, plan: &Plan, workers: Workers, quiet: bool) -> 
     verified
 }
 
+pub fn available_space(root: &Path) -> Result<u64> {
+    // A new game folder does not exist yet, but its nearest existing parent does.
+    let existing = root.ancestors().find(|path| path.exists());
+    fs2::available_space(existing.context("No parent directory")?).context("Reading free space")
+}
+
+/// Changed files are staged as full copies before any is replaced, so all of them must
+/// fit at once, with some headroom for metadata.
+pub fn ensure_space(plan: &Plan, available: u64) -> Result<()> {
+    ensure!(
+        available >= plan.space_bytes.saturating_add(64 * 1024 * 1024),
+        "Insufficient free space: need {} MiB; have {} MiB",
+        plan.space_bytes.div_ceil(1024 * 1024) + 64,
+        available / (1024 * 1024)
+    );
+    Ok(())
+}
+
+/// What `apply` turns the game directory into.
+pub struct Target<'a> {
+    pub root: &'a Path,
+    pub version: &'a str,
+    /// Languages to add to the voice lists.
+    pub voices: &'a [String],
+    /// Set for a new install: whether it includes every optional category.
+    pub new_install: Option<bool>,
+}
+
 pub fn apply(
     api: &Api,
-    root: &Path,
+    target: &Target<'_>,
     plan: &Plan,
-    version: &str,
     workers: Workers,
     quiet: bool,
 ) -> Result<()> {
-    let available = fs2::available_space(root)?;
-    // Conservative: a full staged copy of every changed file, plus metadata headroom.
-    ensure!(
-        available >= plan.stage_bytes.saturating_add(64 * 1024 * 1024),
-        "Insufficient free space: need {} staged bytes plus 64 MiB; have {available}",
-        plan.stage_bytes
-    );
+    let root = target.root;
+    let new_install = target.new_install.is_some();
+    if new_install {
+        install::make_room(root, plan)?;
+    }
+    ensure_space(plan, available_space(root)?)?;
     let staged = RunContext::current()
         .cancel
         .staging(plan.download_bytes, || {
             stage_all(api, root, plan, workers, quiet)
         })?;
     cancelled()?;
-    // Detect a release change before committing any of the staged game files.
-    ensure!(
-        api.branch()?.tag == version,
-        "Official release changed while downloading; rerun the command"
-    );
+    if new_install {
+        // Again, because files may have been added during a download that took hours.
+        install::ensure_unused(root)?;
+    } else {
+        // Detect a release change before committing any of the staged game files.
+        ensure!(
+            api.branch()?.tag == target.version,
+            "Official release changed while downloading; rerun the command"
+        );
+    }
     // Reject stages modified after their joined whole-file verification before
     // ANY destination is replaced. Planned identities are never checksum proof.
     for file in &plan.changed {
@@ -1124,8 +1190,14 @@ pub fn apply(
             "Staged file changed after verification: {}; rerun the command",
             asset.name
         );
+        if new_install {
+            ensure_as_approved(root, asset, file)?;
+        }
     }
-    crate::ensure_game_closed()?;
+    crate::ensure_closed(root, new_install)?;
+    if new_install {
+        install::begin(root)?;
+    }
     // Every replacement is checksum-verified before ANY destination is replaced.
     let mut directories = BTreeSet::from([safe_path(root, &PathBuf::from(STATE).join("staging"))?]);
     let replaced = plan.changed.iter().try_for_each(|file| -> Result<()> {
@@ -1135,8 +1207,17 @@ pub fn apply(
         let destination = game_path(root, &asset.name)?;
         fs::create_dir_all(destination.parent().context("No destination directory")?)?;
         game_path(root, &asset.name)?;
+        if new_install {
+            ensure_as_approved(root, asset, file)?;
+        }
         fs::rename(&source, &destination)?;
-        directories.insert(destination.parent().context("No parent directory")?.into());
+        // Its parents too, because they may be new as well.
+        let parents = destination.ancestors().skip(1);
+        directories.extend(
+            parents
+                .take_while(|path| path.starts_with(root))
+                .map(Path::to_owned),
+        );
         Ok(())
     });
     // One synchronization per directory makes all of its renames durable, also after an
@@ -1149,27 +1230,55 @@ pub fn apply(
     synchronized?;
     verify_installed(root, plan, workers, quiet)?;
     cancelled()?;
-    write_metadata(root, plan, version)?;
+    write_metadata(target, plan)?;
+    // The install is complete, so a problem with cleaning up must not make it look failed.
+    if new_install && let Err(error) = install::clean_up(root, plan) {
+        notice!("warning: could not clean up after the install: {error:#}");
+    }
     Ok(())
 }
 
-fn write_metadata(root: &Path, plan: &Plan, version: &str) -> Result<()> {
+/// Nothing may be replaced in a new game folder that was not there, exactly as it is now,
+/// when the install was approved.
+fn ensure_as_approved(root: &Path, asset: &Asset, file: &FilePlan) -> Result<()> {
+    let current = metadata(&game_path(root, &asset.name)?)?;
+    ensure!(
+        current.as_ref().map(FileIdentity::from) == file.source_identity,
+        "{} was added or changed in the game folder during the download; move it away and rerun the command",
+        asset.name
+    );
+    Ok(())
+}
+
+/// `config.ini` comes last: its version says that everything else is in place.
+fn write_metadata(target: &Target<'_>, plan: &Plan) -> Result<()> {
+    let root = target.root;
+    record_voices(root, target.voices)?;
+    if let Some(full) = target.new_install {
+        install::record_package_type(root, full)?;
+    }
     // Preserve unknown config keys and sections; repair recreates a missing or damaged
     // [General] section so a broken file system state cannot block future runs.
     let path = game_path(root, "config.ini")?;
+    ensure!(
+        target.new_install.is_none() || metadata(&path)?.is_none(),
+        "config.ini was added to the game folder during the install; move it away and rerun the command"
+    );
     let config = match fs::read(&path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
     };
-    let config = upsert_general(
-        &config,
-        &[
-            ("game_version", version),
-            ("channel", "1"),
-            ("sub_channel", "0"),
-        ],
-    );
+    let mut values = vec![
+        ("game_version", target.version),
+        ("channel", "1"),
+        ("sub_channel", "0"),
+    ];
+    if target.new_install.is_some() {
+        // What the official launcher writes for this game. Existing values are kept.
+        values.push(("cps", "mihoyo"));
+    }
+    let config = upsert_general(&config, &values);
     let mut package = Vec::new();
     for entry in &plan.entries {
         let asset = &entry.asset;
@@ -1424,6 +1533,9 @@ mod tests {
                 }))
             });
             assert_eq!((plan.changed.len(), plan.download_bytes), (62, 0));
+            // Everything still has to be written, except the chunk that is already staged.
+            let staged = part(4).len() as u64;
+            assert_eq!(plan.space_bytes, plan.stage_bytes - staged);
             let verified = root.stage(&plan).unwrap();
             assert_eq!(verified.len(), 62);
             for file in &plan.changed {
@@ -1500,6 +1612,177 @@ mod tests {
         assert_eq!(fs::read(root.0.join("live")).unwrap(), b"live");
         assert_eq!(fs::read(root.0.join("written")).unwrap(), b"new");
         assert!(!temporary.exists());
+    }
+
+    /// A small game whose files are already downloaded, as after an interrupted install.
+    fn downloaded_game(root: &Root) -> Vec<Entry> {
+        let data = block(6, 40_000);
+        ["ZenlessZoneZero.exe", "Data/deep/file", "version_info"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let asset = asset(name, &[&data[index..]]);
+                let stage = stage_path(&root.0, name, &asset.hash).unwrap();
+                fs::write(stage, &data[index..]).unwrap();
+                entry(asset)
+            })
+            .collect()
+    }
+
+    fn install(root: &Root, plan: &Plan) -> Result<()> {
+        let target = Target {
+            root: &root.0,
+            version: "9.8.7",
+            voices: &["ja-jp".to_owned()],
+            new_install: Some(false),
+        };
+        apply(&Api::new().unwrap(), &target, plan, workers(), true)
+    }
+
+    #[test]
+    fn an_install_puts_files_in_place_and_records_the_version() {
+        run(|| {
+            let root = Root::new("install");
+            let staging = root.0.join(STATE).join("staging");
+            let unused = staging.join(format!("{0}-{0}", "0123456789abcdef".repeat(2)));
+            fs::write(&unused, "from another release").unwrap();
+            fs::write(staging.join("notes"), "not ours").unwrap();
+            let entries = downloaded_game(&root);
+            let plan = root.scan(entries, no_layout);
+            assert_eq!((plan.download_bytes, plan.space_bytes), (0, 0));
+            install::ensure_unused(&root.0).unwrap();
+            install::make_room(&root.0, &plan).unwrap();
+            assert!(unused.exists(), "deleted although there is enough space");
+            install(&root, &plan).unwrap();
+            for entry in &plan.entries {
+                let installed = fs::read(root.0.join(&entry.asset.name)).unwrap();
+                assert_eq!(md5::compute(installed).0, entry.asset.hash);
+            }
+            let read = |name: &str| fs::read_to_string(root.0.join(name)).unwrap();
+            let config = read("config.ini");
+            for line in ["[General]", "game_version=9.8.7", "channel=1", "cps=mihoyo"] {
+                assert!(config.lines().any(|found| found == line), "{config}");
+            }
+            assert_eq!(read(VOICE_LIST), "Japanese\r\n");
+            assert_eq!(
+                read("ZenlessZoneZero_Data/Persistent/KBasePackage"),
+                r#"{"packageType":"BASE"}"#
+            );
+            assert_eq!(read("pkg_version").lines().count(), 3);
+            assert!(!install::unfinished(&root.0).unwrap());
+            let left: Vec<_> = fs::read_dir(staging)
+                .unwrap()
+                .map(|item| item.unwrap().file_name())
+                .collect();
+            assert_eq!(left, ["notes"]);
+        });
+    }
+
+    #[test]
+    fn an_install_never_replaces_a_file_that_appeared_meanwhile() {
+        run(|| {
+            let root = Root::new("appeared");
+            let plan = root.scan(downloaded_game(&root), no_layout);
+            root.write("version_info", b"mine");
+            let error = install(&root, &plan).unwrap_err().to_string();
+            assert!(error.contains("already contains the game"), "{error}");
+            assert_eq!(fs::read(root.0.join("version_info")).unwrap(), b"mine");
+            assert!(!root.0.join("ZenlessZoneZero.exe").exists());
+            assert!(!install::unfinished(&root.0).unwrap());
+        });
+    }
+
+    #[test]
+    fn a_resumed_install_replaces_only_what_was_approved() {
+        run(|| {
+            let root = Root::new("approved");
+            install::begin(&root.0).unwrap();
+            root.write("version_info", b"approved for replacement");
+            let plan = root.scan(downloaded_game(&root), |_| Ok(None));
+            assert_eq!(plan.changes.iter().filter(|c| !c.missing).count(), 1);
+            for (name, content) in [
+                ("version_info", "another file"),
+                ("ZenlessZoneZero.exe", "new"),
+            ] {
+                let before = fs::read(root.0.join(name)).ok();
+                fs::remove_file(root.0.join(name)).ok();
+                root.write(name, content.as_bytes());
+                let error = install(&root, &plan).unwrap_err().to_string();
+                assert!(error.contains("added or changed"), "{error}");
+                assert_eq!(fs::read_to_string(root.0.join(name)).unwrap(), content);
+                assert!(before.is_none_or(|before| before != content.as_bytes()));
+                assert!(!root.0.join("Data").exists(), "published before refusing");
+            }
+        });
+    }
+
+    #[test]
+    fn a_stage_that_shares_its_data_still_needs_space() {
+        run(|| {
+            let root = Root::new("shared");
+            let entries = downloaded_game(&root);
+            let asset = &entries[0].asset;
+            let stage = stage_path(&root.0, &asset.name, &asset.hash).unwrap();
+            let size = asset.size;
+            fs::hard_link(&stage, root.0.join("link")).unwrap();
+            let plan = root.scan(entries, no_layout);
+            assert_eq!((plan.download_bytes, plan.space_bytes), (0, size));
+        });
+    }
+
+    #[test]
+    fn every_optional_category_excludes_variants_that_no_category_owns() {
+        let root = Root::new("variants");
+        let fields = ["game", "10103", "en-us", "mini-en-us", "en-us-extra"];
+        let package = |field: &&str| -> Package {
+            serde_json::from_value(serde_json::json!({
+                "category_id": *field, "matching_field": *field,
+                "manifest": {"id": "", "checksum": "", "compressed_size": "0", "uncompressed_size": "0"},
+                "chunk_download": {"url_prefix": "", "compression": 0, "encryption": 0},
+                "manifest_download": {"url_prefix": "", "compression": 0, "encryption": 0},
+            }))
+            .unwrap()
+        };
+        let categories: Vec<Category> = fields[..3]
+            .iter()
+            .map(|field| {
+                serde_json::from_value(serde_json::json!({
+                    "category_id": *field, "matching_field": *field, "scenarios": [],
+                }))
+                .unwrap()
+            })
+            .collect();
+        let packages = fields.iter().map(package).collect();
+        let voices = ["en-us".to_owned()];
+        let selected = select_packages(&root.0, packages, &categories, true, &voices).unwrap();
+        let selected: Vec<_> = selected.iter().map(|p| p.matching_field.as_str()).collect();
+        assert_eq!(selected, fields[..3]);
+    }
+
+    #[test]
+    fn voice_lists_are_not_touched_without_a_choice() {
+        let root = Root::new("voices");
+        let list = root.0.join(GAME_VOICE_LIST);
+        fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &list).unwrap();
+        record_voices(&root.0, &[]).unwrap();
+        assert!(record_voices(&root.0, &["ja-jp".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn an_install_interrupted_between_files_continues_with_the_rest() {
+        run(|| {
+            let root = Root::new("halfway");
+            let entries = downloaded_game(&root);
+            install::begin(&root.0).unwrap();
+            let asset = &entries[0].asset;
+            let stage = stage_path(&root.0, &asset.name, &asset.hash).unwrap();
+            fs::rename(stage, root.0.join(&asset.name)).unwrap();
+            install::ensure_unused(&root.0).unwrap();
+            let plan = root.scan(entries, no_layout);
+            assert_eq!((plan.changed.len(), plan.download_bytes), (2, 0));
+            assert!(plan.changes.iter().all(|change| change.missing));
+        });
     }
 
     #[test]

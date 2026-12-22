@@ -1,4 +1,4 @@
-//! Blocking client for checking, updating and repairing an existing Global installation.
+//! Blocking client for installing, checking, updating and repairing the Global game.
 //! Run it on a background thread in graphical applications. The caller owns its
 //! cancellation handle and decides whether to approve the exact displayed plan.
 macro_rules! notice {
@@ -11,6 +11,7 @@ mod api;
 mod context;
 mod files;
 mod hashing;
+mod install;
 mod installed;
 mod manifest;
 mod md5x16;
@@ -31,11 +32,16 @@ use std::{
 };
 pub use updater::{Change, Group};
 
+/// Installed when a new install names no voice language.
+const DEFAULT_VOICE: &str = "en-us";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Check,
     Update,
     Repair,
+    /// Download the whole game into a new or empty folder, or continue doing so.
+    Install,
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +51,7 @@ pub struct Options {
     /// Files checked and chunks processed at once. Up to twice as many are downloaded.
     pub jobs: u8,
     pub full: bool,
+    /// Voice languages to maintain. Empty keeps the installed ones, or installs English.
     pub voice: Vec<String>,
     /// Opt in to terminal progress bars and nonfatal diagnostics. Off by default.
     pub terminal_progress: bool,
@@ -112,6 +119,7 @@ pub struct Report {
     pub missing_files: usize,
     pub changed_files: usize,
     pub download_bytes: u64,
+    /// Free space that staging still needs. Data staged by an interrupted run is not in it.
     pub staging_bytes: u64,
     pub selected_install_bytes: u64,
     pub changes: Vec<Change>,
@@ -130,7 +138,7 @@ pub struct Installation {
 /// # Errors
 /// Returns an error when the directory is not a Global installation or cannot be read.
 pub fn installation(game_dir: Option<PathBuf>) -> Result<Installation> {
-    let root = game_directory(game_dir)?;
+    let root = existing_directory(&game_directory(game_dir)?)?;
     let version = inspect_installation(&root, false)?.version;
     let voice_packs = updater::installed_voices(&root)?;
     Ok(Installation {
@@ -171,34 +179,25 @@ fn perform(
     mut progress: impl FnMut(Progress),
     mut confirm: impl FnMut(&Report) -> Result<bool>,
 ) -> Result<Outcome> {
-    let repair = options.mode == Mode::Repair;
+    let install = options.mode == Mode::Install;
     let modifies = options.mode != Mode::Check;
-    let root = game_directory(options.game_dir.take())?;
+    let root = target_directory(&mut options)?;
     let workers = workers::Workers::new(&root, usize::from(options.jobs));
     let reservation = if modifies {
-        ensure_game_closed()?;
+        ensure_closed(&root, install)?;
         updater::existing_lock(&root)?
     } else {
         None
     };
-    let local = inspect_installation(&root, options.mode == Mode::Update)?;
-    if repair {
-        ensure!(
-            local.global_evidence,
-            "Cannot confirm a Global Windows installation: config.ini and version_info are both missing; restore at least one of them"
-        );
-    }
+    let local = local_state(&root, options.mode)?;
 
     progress(Progress::Fetching);
     cancelled()?;
     let api = api::Api::new()?;
     let (branch, build) = api.latest()?;
     let (packages, entries, restored_groups) =
-        load_entries(&api, &root, build, &branch.categories, &options, repair)?;
-    let voice_packs: Vec<_> = selected_voices(&packages)
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+        load_entries(&api, &root, build, &branch.categories, &options)?;
+    let voice_packs = selected_voices(&packages);
     progress(Progress::Checking {
         installed_version: local.version.clone(),
         latest_version: branch.tag.clone(),
@@ -240,36 +239,58 @@ fn perform(
         restored_groups,
         selected_manifests: packages.len(),
         voice_packs,
-        files_checked: plan.entries.len(),
-        missing_files: plan.changes.iter().filter(|c| c.missing).count(),
-        changed_files: plan.changes.iter().filter(|c| !c.missing).count(),
-        download_bytes: plan.download_bytes,
-        staging_bytes: plan.stage_bytes,
-        selected_install_bytes: plan.total_bytes,
-        changes: std::mem::take(&mut plan.changes),
+        ..planned(&mut plan)
     };
+    if install {
+        install::ensure_room(&root, &plan)?;
+    }
     finish(options.mode, report, &mut confirm, || {
-        ensure_game_closed()?;
+        ensure_closed(&root, install)?;
+        if install {
+            // Files may have appeared while the plan was being made or confirmed.
+            install::prepare(&root)?;
+        }
         let _lock = updater::lock_for_apply(&root, reservation)?;
         progress(Progress::Applying);
         cancelled()?;
-        ensure_game_closed()?;
+        ensure_closed(&root, install)?;
         if let Some((version, (packages, assets))) = previous {
             installed::remember(&root, &version, &packages, assets.iter());
         }
         let quiet = !options.terminal_progress;
-        updater::apply(&api, &root, &plan, &branch.tag, workers, quiet)?;
-        if !options.voice.is_empty() {
-            updater::record_voices(&root, &options.voice)?;
-        }
+        let target = updater::Target {
+            root: &root,
+            version: &branch.tag,
+            voices: &options.voice,
+            new_install: install.then_some(options.full),
+        };
+        updater::apply(&api, &target, &plan, workers, quiet)?;
         installed::remember(
             &root,
             &branch.tag,
             &packages,
             plan.entries.iter().map(|entry| &entry.asset),
         );
+        // The approved version is complete either way, so this is only worth a mention.
+        if install && api.branch().is_ok_and(|latest| latest.tag != branch.tag) {
+            notice!("A newer version came out during the download; run update to get it.");
+        }
         Ok(())
     })
+}
+
+/// The part of the report that comes from the plan. Moves the list of changes out of it.
+fn planned(plan: &mut updater::Plan) -> Report {
+    Report {
+        files_checked: plan.entries.len(),
+        missing_files: plan.changes.iter().filter(|c| c.missing).count(),
+        changed_files: plan.changes.iter().filter(|c| !c.missing).count(),
+        download_bytes: plan.download_bytes,
+        staging_bytes: plan.space_bytes,
+        selected_install_bytes: plan.total_bytes,
+        changes: std::mem::take(&mut plan.changes),
+        ..Report::default()
+    }
 }
 
 fn finish(
@@ -293,11 +314,11 @@ fn finish(
     Ok(Outcome::Applied(report))
 }
 
-fn selected_voices(packages: &[manifest::Package]) -> Vec<&str> {
+fn selected_voices(packages: &[manifest::Package]) -> Vec<String> {
     packages
         .iter()
         .filter(|p| ["en-us", "ja-jp", "ko-kr", "zh-cn"].contains(&p.matching_field.as_str()))
-        .map(|p| p.matching_field.as_str())
+        .map(|p| p.matching_field.clone())
         .collect()
 }
 
@@ -362,13 +383,12 @@ fn load_entries(
     build: api::Build,
     categories: &[manifest::Category],
     args: &Options,
-    repair: bool,
 ) -> Result<(
     Vec<manifest::Package>,
     Vec<manifest::Entry>,
     Vec<updater::Group>,
 )> {
-    if repair {
+    if args.mode == Mode::Repair {
         let mut scope = updater::repair_scope(root, build.manifests, categories, &args.voice)?;
         let manifests = api.grouped_entries(std::mem::take(&mut scope.packages))?;
         let selection = updater::select_repair(root, &scope, manifests, args.full)?;
@@ -382,30 +402,65 @@ fn load_entries(
 }
 
 fn game_directory(directory: Option<PathBuf>) -> Result<PathBuf> {
-    let directory = match directory {
-        Some(path) => path,
-        None => {
-            PathBuf::from(std::env::var_os("HOME").context("HOME is not set; pass --game-dir")?)
-                .join("Games/Zenless")
-        }
-    };
-    fs::canonicalize(&directory)
+    match directory {
+        Some(path) => Ok(path),
+        None => Ok(PathBuf::from(
+            std::env::var_os("HOME").context("HOME is not set; pass --game-dir")?,
+        )
+        .join("Games/Zenless")),
+    }
+}
+
+/// The folder to work in. For an install it may not exist yet, but it must be unused.
+fn target_directory(options: &mut Options) -> Result<PathBuf> {
+    let directory = game_directory(options.game_dir.take())?;
+    if options.mode != Mode::Install {
+        return existing_directory(&directory);
+    }
+    let root = install::resolve(&directory)?;
+    install::ensure_unused(&root)?;
+    if options.voice.is_empty() {
+        options.voice.push(DEFAULT_VOICE.to_owned());
+    }
+    Ok(root)
+}
+
+fn existing_directory(directory: &Path) -> Result<PathBuf> {
+    fs::canonicalize(directory)
         .with_context(|| format!("Opening game directory {}", directory.display()))
 }
 
+#[derive(Default)]
 struct LocalState {
     version: Option<String>,
     problems: Vec<String>,
     global_evidence: bool,
 }
 
+fn local_state(root: &Path, mode: Mode) -> Result<LocalState> {
+    if mode == Mode::Install {
+        return Ok(LocalState::default());
+    }
+    let local = inspect_installation(root, mode == Mode::Update)?;
+    ensure!(
+        mode != Mode::Repair || local.global_evidence,
+        "Cannot confirm a Global Windows installation: config.ini and version_info are both missing; restore at least one of them"
+    );
+    Ok(local)
+}
+
 // `strict` keeps the historical update preconditions. Repair inspects the same files
 // without failing on damage, because rebuilding that metadata is part of its job.
 fn inspect_installation(root: &Path, strict: bool) -> Result<LocalState> {
+    ensure!(
+        !install::unfinished(root)?,
+        "The game in {} is not completely installed; run install again to continue",
+        root.display()
+    );
     let exe = files::metadata(&files::game_path(root, "ZenlessZoneZero.exe")?)?.is_some();
     ensure!(
         exe || (!strict && looks_like_installation(root)?),
-        "Not an existing ZZZ installation: {}",
+        "Not an existing ZZZ installation: {}; use install to download the game",
         root.display()
     );
     let mut problems = Vec::new();
@@ -512,6 +567,15 @@ fn config_value<'a>(config: &'a str, key: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+fn ensure_closed(root: &Path, install: bool) -> Result<()> {
+    // Another copy of the game may run during a download. Only an install that was
+    // interrupted while putting files in place can have something to run.
+    if install && !install::unfinished(root)? {
+        return Ok(());
+    }
+    ensure_game_closed()
 }
 
 fn ensure_game_closed() -> Result<()> {

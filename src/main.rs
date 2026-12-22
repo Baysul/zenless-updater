@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
 };
-use zenless_updater::{Cancellation, Mode, Options, Outcome, Progress, Report};
+use zenless_updater::{Cancellation, Change, Mode, Options, Outcome, Progress, Report};
 
 // musl's allocator slows down badly when the parallel checks and downloads allocate from many threads at once.
 #[cfg(target_env = "musl")]
@@ -15,8 +15,8 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Update or repair an existing Global Zenless Zone Zero installation using official Sophon chunks.",
-    after_help = "No command means check. Check never changes game files; exit 2 means an update or repair is needed.\nBoth `update` and `repair` target the latest release. Repair also restores missing resource groups and damaged launcher metadata.\nDefault game directory: $HOME/Games/Zenless"
+    about = "Install, update or repair the Global version of Zenless Zone Zero using official Sophon chunks.",
+    after_help = "No command means check. Check never changes game files; exit 2 means an update or repair is needed.\n`install` needs a new or empty folder, and continues an interrupted download when run again.\nBoth `update` and `repair` target the latest release. Repair also restores missing resource groups and damaged launcher metadata.\nDefault game directory: $HOME/Games/Zenless"
 )]
 struct Args {
     #[arg(short = 'd', long, global = true, value_name = "DIR")]
@@ -27,7 +27,7 @@ struct Args {
     /// Include every optional resource category, not just base + installed categories
     #[arg(long, global = true)]
     full: bool,
-    /// Voice packs to maintain (comma-separated). Default: detect installed packs
+    /// Voice packs to maintain (comma-separated). Default: detect installed packs, or en-us for a new install
     #[arg(long, global = true, value_delimiter = ',', value_parser = ["en-us", "ja-jp", "ko-kr", "zh-cn"])]
     voice: Vec<String>,
     /// Print a machine-readable check report (check only)
@@ -43,6 +43,13 @@ enum Command {
     Check,
     /// Download, verify and atomically replace files; asks for confirmation
     Update {
+        /// Accept the displayed plan without prompting
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Download the whole game into a new or empty folder; asks for confirmation
+    #[command(visible_alias = "download")]
+    Install {
         /// Accept the displayed plan without prompting
         #[arg(short = 'y', long)]
         yes: bool,
@@ -86,7 +93,19 @@ fn print_report(report: &Report, json: bool) -> Result<()> {
             );
         }
     }
-    for change in report.changes.iter().take(12) {
+    let changes: Vec<_> = report.changes.iter().collect();
+    print_changes(&changes[..changes.len().min(12)]);
+    if changes.len() > 12 {
+        eprintln!(
+            "  … {} more (use check --json for every path)",
+            changes.len() - 12
+        );
+    }
+    Ok(())
+}
+
+fn print_changes(changes: &[&Change]) {
+    for change in changes {
         eprintln!(
             "  {} {} ({})",
             if change.missing { "missing" } else { "changed" },
@@ -94,13 +113,6 @@ fn print_report(report: &Report, json: bool) -> Result<()> {
             human_size(change.download_bytes)
         );
     }
-    if report.changes.len() > 12 {
-        eprintln!(
-            "  … {} more (use check --json for every path)",
-            report.changes.len() - 12
-        );
-    }
-    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -118,6 +130,7 @@ fn run() -> Result<u8> {
     let (mode, yes) = match args.command {
         Some(Command::Update { yes }) => (Mode::Update, yes),
         Some(Command::Repair { yes }) => (Mode::Repair, yes),
+        Some(Command::Install { yes }) => (Mode::Install, yes),
         Some(Command::Check) | None => (Mode::Check, false),
     };
     ensure!(
@@ -140,18 +153,42 @@ fn run() -> Result<u8> {
         cancel,
         |progress| {
             if !args.json {
-                print_progress(progress);
+                print_progress(progress, mode);
             }
         },
         |report| {
-            print_report(report, false)?;
-            confirm_update(yes, mode == Mode::Repair)
+            if mode == Mode::Install {
+                print_install(report);
+            } else {
+                print_report(report, false)?;
+            }
+            confirm(yes, mode)
         },
     )?;
     print_outcome(outcome, mode, args.json)
 }
 
-fn print_progress(progress: Progress) {
+/// Every file is missing before an install, so listing them would say nothing.
+fn print_install(report: &Report) {
+    eprintln!("Folder: {}", report.game_dir.display());
+    eprintln!(
+        "Download: {}  Game size: {}  Free space needed: {} (+64 MiB)",
+        human_size(report.download_bytes),
+        human_size(report.selected_install_bytes),
+        human_size(report.staging_bytes)
+    );
+    if report.changed_files > 0 {
+        eprintln!(
+            "{} files already in this folder differ from this version and will be replaced:",
+            report.changed_files
+        );
+        // All of them, because no other command lists them before the install is complete.
+        let changes: Vec<_> = report.changes.iter().filter(|c| !c.missing).collect();
+        print_changes(&changes);
+    }
+}
+
+fn print_progress(progress: Progress, mode: Mode) {
     match progress {
         Progress::Fetching => eprintln!("Fetching official Global release metadata…"),
         Progress::Checking {
@@ -160,10 +197,14 @@ fn print_progress(progress: Progress) {
             selected_manifests,
             voice_packs,
         } => {
-            eprintln!(
-                "Installed: {}  Latest: {latest_version}  Selected manifests: {selected_manifests}",
-                installed_version.as_deref().unwrap_or("unknown")
-            );
+            if mode == Mode::Install {
+                eprintln!("Version: {latest_version}  Selected manifests: {selected_manifests}");
+            } else {
+                eprintln!(
+                    "Installed: {}  Latest: {latest_version}  Selected manifests: {selected_manifests}",
+                    installed_version.as_deref().unwrap_or("unknown")
+                );
+            }
             eprintln!(
                 "Voice packs: {}",
                 if voice_packs.is_empty() {
@@ -172,7 +213,9 @@ fn print_progress(progress: Progress) {
                     voice_packs.join(", ")
                 }
             );
-            eprintln!("Verifying local files and reusable chunks…");
+            if mode != Mode::Install {
+                eprintln!("Verifying local files and reusable chunks…");
+            }
         }
         Progress::Applying => {}
     }
@@ -211,7 +254,13 @@ fn print_outcome(outcome: Outcome, mode: Mode, json: bool) -> Result<u8> {
             Ok(0)
         }
         Outcome::Applied(report) => {
-            if mode == Mode::Repair {
+            if mode == Mode::Install {
+                eprintln!(
+                    "Downloaded and verified {}. To play, run ZenlessZoneZero.exe with Wine or Proton from {}",
+                    report.latest_version,
+                    report.game_dir.display()
+                );
+            } else if mode == Mode::Repair {
                 eprintln!(
                     "Repaired and verified {} files for {}. Launch the game with your existing Wine/Proton setup.",
                     report.files_checked, report.latest_version
@@ -227,14 +276,21 @@ fn print_outcome(outcome: Outcome, mode: Mode, json: bool) -> Result<u8> {
     }
 }
 
-fn confirm_update(yes: bool, repair: bool) -> Result<bool> {
+fn confirm(yes: bool, mode: Mode) -> Result<bool> {
     if yes {
         return Ok(true);
     }
-    eprint!(
-        "{} these official game files? Listed modded files will be overwritten; unrelated files are kept. [y/N] ",
-        if repair { "Repair" } else { "Replace" }
-    );
+    match mode {
+        Mode::Install => eprint!("Download the game into this folder? [y/N] "),
+        _ => eprint!(
+            "{} these official game files? Listed modded files will be overwritten; unrelated files are kept. [y/N] ",
+            if mode == Mode::Repair {
+                "Repair"
+            } else {
+                "Replace"
+            }
+        ),
+    }
     io::stderr().flush()?;
     let mut response = String::new();
     io::stdin().read_line(&mut response)?;

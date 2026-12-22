@@ -1,10 +1,11 @@
 # zenless-updater
 
-Update or repair Zenless Zone Zero on Linux without downloading the whole game again. It reuses game data you already have and downloads only what's needed.
+Download, update or repair the Global version of Zenless Zone Zero on Linux. Updates and repairs reuse game data you already have and download only what's needed.
 
 ## What you need
 
-- An existing Windows installation of the Global version of the game
+- An existing Windows installation of the Global version of the game, or about 71 GiB of free space to download it
+- Wine or Proton to play it, which the updater doesn't set up
 - Rust and a C compiler, only if you build the updater yourself
 
 ## Download
@@ -24,6 +25,20 @@ Run this from the project folder:
 ```sh
 cargo build --release --locked
 ```
+
+## Download the game
+
+If you don't have the game yet, download it into a new or empty folder:
+
+```sh
+./target/release/zenless-updater -d "/path/to/Zenless" install
+```
+
+Without `-d`, it goes into `~/Games/Zenless`. The updater shows the download size and asks for confirmation first. You can stop at any time with Ctrl+C. Run the same command again, with the same options, to continue where it left off. It also waits out short connection problems by itself.
+
+This installs the base game with English voices. To choose other languages, add `--voice` with one or more of the [language codes](#add-a-voice-language), such as `--voice ja-jp`. To also get the optional content that the game would otherwise download later, about 17 GiB more, add `--full`.
+
+If a new version comes out during the download, the updater finishes the version it started. Run `update` afterwards.
 
 ## Update your game
 
@@ -85,6 +100,6 @@ For all available options:
 
 ## Use from Rust
 
-The package also exports a blocking `zenless_updater` library. In a GUI, call `run` on a worker thread. Pass it options, a `Cancellation` handle, a progress callback, and a confirmation callback. `Options::new(Mode::Check, game_dir)` uses the CLI defaults with terminal output disabled. Progress reports the current phase (fetching, checking, or applying). While files are hashed, `scan()` on a clone of the handle returns the bytes checked so far and the total. `installation` reads the installed version and voice languages from local records, and `latest_version` asks which version is current, both without checking files. A clone of the handle can cancel that invocation. An HTTP request already in progress may take until its timeout to finish.
+The package also exports a blocking `zenless_updater` library. In a GUI, call `run` on a worker thread. Pass it options, a `Cancellation` handle, a progress callback, and a confirmation callback. `Options::new(Mode::Check, game_dir)` uses the CLI defaults with terminal output disabled. `Mode::Install` downloads the game into a folder that is new, empty or holds an interrupted install, and creates nothing before the confirmation. Progress reports the current phase (fetching, checking, or applying). While files are hashed, `scan()` on a clone of the handle returns the bytes checked so far and the total. `installation` reads the installed version and voice languages from local records, and `latest_version` asks which version is current, both without checking files. A clone of the handle can cancel that invocation. An HTTP request already in progress may take until its timeout to finish.
 
-Check never prompts. When Update or Repair finds work to do, the confirmation callback receives a `&Report` before any changes are applied. Return `Ok(false)` to decline, including when a user dismisses a prompt or the UI disconnects. A check, decline, or no-op leaves game files and updater state untouched. The library uses the same official endpoints, integrity checks, lock, and game-closed guard as the CLI.
+Check never prompts. When Install, Update or Repair finds work to do, the confirmation callback receives a `&Report` before any changes are applied. Return `Ok(false)` to decline, including when a user dismisses a prompt or the UI disconnects. A check, decline, or no-op leaves game files and updater state untouched. The library uses the same official endpoints, integrity checks, lock, and game-closed guard as the CLI.

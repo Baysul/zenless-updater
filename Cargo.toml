@@ -3,7 +3,7 @@ name = "zenless-updater"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.1"
-description = "A small, incremental Zenless Zone Zero updater for Linux"
+description = "A small Zenless Zone Zero downloader and incremental updater for Linux"
 license = "MIT"
 
 [dependencies]
