@@ -1,12 +1,14 @@
-//! Per-run cancellation is bound to the caller, its private Rayon workers and
-//! the scoped network reader. No signal handler or process-wide flag is installed.
-use anyhow::{Result, ensure};
+//! Per-run cancellation is bound to the caller and its scoped worker threads.
+//! No signal handler or process-wide flag is installed.
+use anyhow::{Error, Result, ensure};
 use std::{
     cell::RefCell,
+    panic,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
 };
 
 /// Verified compressed network bytes during staging. The estimate can change
@@ -31,6 +33,8 @@ struct Control {
     cancelled: AtomicBool,
     scan: Mutex<Option<ScanProgress>>,
     transfer: Mutex<Option<DownloadProgress>>,
+    /// A worker failed, so its paused siblings must stop waiting and return.
+    failed: AtomicBool,
     wake: Condvar,
 }
 
@@ -103,16 +107,30 @@ impl Cancellation {
     fn ready(&self) -> MutexGuard<'_, Option<DownloadProgress>> {
         self.0
             .wake
-            .wait_while(self.state(), |p| p.is_some_and(|p| p.paused))
+            .wait_while(self.state(), |p| {
+                p.is_some_and(|p| p.paused) && !self.0.failed.load(Ordering::Relaxed)
+            })
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn checkpoint(&self) -> Result<()> {
         drop(self.ready());
+        ensure!(
+            !self.0.failed.load(Ordering::Relaxed),
+            "Stopped because another worker failed"
+        );
         self.check()
     }
 
+    fn worker_failed(&self) {
+        self.0.failed.store(true, Ordering::Relaxed);
+        // Pair with the waiter's mutex so it cannot miss the notification.
+        drop(self.state());
+        self.0.wake.notify_all();
+    }
+
     pub(crate) fn staging<T>(&self, total: u64, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.0.failed.store(false, Ordering::Relaxed);
         *self.state() = Some(DownloadProgress {
             total,
             ..Default::default()
@@ -192,6 +210,110 @@ impl RunContext {
                 .clone()
         })
     }
+}
+
+/// Items handed out to parallel workers one at a time, so none are queued up front.
+pub(crate) struct Queue<I> {
+    items: Mutex<Option<I>>,
+    failure: Mutex<Option<Error>>,
+}
+
+impl<I: Iterator> Queue<I> {
+    /// The next item, or `None` once every item is taken or a worker has failed.
+    pub(crate) fn next(&self) -> Option<I::Item> {
+        self.items
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()?
+            .next()
+    }
+
+    /// Keep the first error: later ones may only be its consequences.
+    fn fail(&self, error: Error) {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(error);
+        *self.items.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+/// Run `work` on up to `threads` threads that share this run's cancellation and `items`.
+/// After a failure no further items are handed out, and work in progress finishes.
+pub(crate) fn parallel<I>(
+    threads: usize,
+    items: I,
+    work: impl Fn(&Queue<I>) -> Result<()> + Sync,
+) -> Result<()>
+where
+    I: Iterator + Send,
+{
+    let queue = Queue {
+        items: Mutex::new(Some(items)),
+        failure: Mutex::new(None),
+    };
+    let context = RunContext::current();
+    let run = || {
+        context.enter(|| {
+            if let Err(error) = work(&queue) {
+                queue.fail(error);
+                context.cancel.worker_failed();
+            }
+        });
+    };
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for _ in 0..threads.max(1) {
+            match thread::Builder::new().spawn_scoped(scope, run) {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    queue.fail(Error::new(error).context("Starting a worker thread"));
+                    context.cancel.worker_failed();
+                    break;
+                }
+            }
+        }
+        for worker in workers {
+            if let Err(payload) = worker.join() {
+                panic::resume_unwind(payload);
+            }
+        }
+    });
+    let failure = queue
+        .failure
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    failure.map_or(Ok(()), Err)
+}
+
+/// Apply `work` to every item on up to `threads` threads, keeping the order of `items`.
+/// Each thread passes its own `state` to every call.
+pub(crate) fn parallel_map<T: Sync, S, R: Send>(
+    threads: usize,
+    items: &[T],
+    state: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let results = Mutex::new(Vec::with_capacity(items.len()));
+    parallel(
+        threads.min(items.len()),
+        items.iter().enumerate(),
+        |queue| {
+            let mut state = state();
+            while let Some((index, item)) = queue.next() {
+                cancelled()?;
+                let result = work(&mut state, item)?;
+                results
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((index, result));
+            }
+            Ok(())
+        },
+    )?;
+    let mut results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    results.sort_unstable_by_key(|(index, _)| *index);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
 }
 
 pub(crate) fn cancelled() -> Result<()> {

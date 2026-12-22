@@ -1,5 +1,6 @@
 use crate::{
     cancelled,
+    context::parallel_map,
     manifest::{Branch, Chunk, Download, Entry, Manifest, Package, valid_hash, validate_entries},
     transfer::{self, Resources},
 };
@@ -14,6 +15,8 @@ use std::{
 };
 
 const API: &str = "https://sg-hyp-api.hoyoverse.com/hyp/hyp-connect/api/getGameBranches";
+/// Manifests are small, so fetching them is limited by latency rather than bandwidth.
+const MANIFEST_REQUESTS: usize = 16;
 const BUILD: &str = "https://sg-public-api.hoyoverse.com/downloader/sophon_chunk/api/getBuild";
 
 #[derive(Clone)]
@@ -261,12 +264,13 @@ impl Api {
 
     /// Download every manifest, keeping each package association for repair selection.
     pub fn grouped_entries(&self, packages: &[Package]) -> Result<Vec<(Package, Vec<Entry>)>> {
-        use rayon::prelude::*;
-        let groups: Result<Vec<Vec<Entry>>> = packages
-            .par_iter()
-            .map(|package| self.package_entries(package))
-            .collect();
-        Ok(packages.iter().cloned().zip(groups?).collect())
+        let groups = parallel_map(
+            MANIFEST_REQUESTS,
+            packages,
+            || (),
+            |(), package| self.package_entries(package),
+        )?;
+        Ok(packages.iter().cloned().zip(groups).collect())
     }
 
     pub fn entries(&self, packages: &[Package]) -> Result<Vec<Entry>> {

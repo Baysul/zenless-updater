@@ -155,26 +155,21 @@ pub fn run(
     confirm: impl FnMut(&Report) -> Result<bool>,
 ) -> Result<Outcome> {
     options.validate()?;
-    let context = RunContext::new(cancel, options.terminal_progress);
-    let workers = rayon::ThreadPoolBuilder::new().num_threads(usize::from(options.jobs));
-    context.enter(|| {
+    RunContext::new(cancel, options.terminal_progress).enter(|| {
         cancelled()?;
-        workers.build_scoped(
-            |worker| context.enter(|| worker.run()),
-            |pool| perform(options, pool, on_progress, confirm),
-        )?
+        perform(options, on_progress, confirm)
     })
 }
 
 fn perform(
     mut options: Options,
-    pool: &rayon::ThreadPool,
     mut progress: impl FnMut(Progress),
     mut confirm: impl FnMut(&Report) -> Result<bool>,
 ) -> Result<Outcome> {
     let repair = options.mode == Mode::Repair;
     let modifies = options.mode != Mode::Check;
     let root = game_directory(options.game_dir.take())?;
+    let jobs = usize::from(options.jobs);
     let reservation = if modifies {
         ensure_game_closed()?;
         updater::existing_lock(&root)?
@@ -193,23 +188,9 @@ fn perform(
     cancelled()?;
     let api = api::Api::new()?;
     let (branch, build) = api.latest()?;
-    let (packages, entries, restored_groups) = load_entries(
-        pool,
-        &api,
-        &root,
-        build,
-        &branch.categories,
-        &options,
-        repair,
-    )?;
-    let installed = load_installed(
-        pool,
-        &api,
-        &root,
-        &branch,
-        &packages,
-        local.version.as_deref(),
-    )?;
+    let (packages, entries, restored_groups) =
+        load_entries(&api, &root, build, &branch.categories, &options, repair)?;
+    let installed = load_installed(&api, &root, &branch, &packages, local.version.as_deref())?;
     let voice_packs: Vec<_> = selected_voices(&packages)
         .into_iter()
         .map(str::to_owned)
@@ -221,14 +202,13 @@ fn perform(
         voice_packs: voice_packs.clone(),
     });
     cancelled()?;
-    let mut plan = pool.install(|| {
-        updater::scan(
-            &root,
-            entries,
-            installed.as_ref().map(|s| s.assets.as_slice()),
-            !options.terminal_progress,
-        )
-    })?;
+    let mut plan = updater::scan(
+        &root,
+        entries,
+        installed.as_ref().map(|s| s.assets.as_slice()),
+        jobs,
+        !options.terminal_progress,
+    )?;
     let needs_update = local.version.as_deref() != Some(branch.tag.as_str())
         || !plan.changed.is_empty()
         || !local.problems.is_empty();
@@ -258,9 +238,8 @@ fn perform(
         if let Some(previous) = &installed {
             installed::remember(&root, previous);
         }
-        pool.install(|| {
-            updater::apply(&api, &root, &plan, &branch.tag, !options.terminal_progress)
-        })?;
+        let quiet = !options.terminal_progress;
+        updater::apply(&api, &root, &plan, &branch.tag, jobs, quiet)?;
         if !options.voice.is_empty() {
             updater::record_voices(&root, &options.voice)?;
         }
@@ -304,7 +283,6 @@ fn selected_voices(packages: &[manifest::Package]) -> Vec<&str> {
 /// Optional old layouts only identify candidate offsets. Scan and apply still hash
 /// the local bytes, and expired/unavailable official releases do not block updates.
 fn load_installed(
-    pool: &rayon::ThreadPool,
     api: &api::Api,
     root: &Path,
     branch: &manifest::Branch,
@@ -333,7 +311,7 @@ fn load_installed(
                     .any(|new| new.matching_field == old.matching_field)
             })
             .collect();
-        let entries = pool.install(|| api.entries(&packages))?;
+        let entries = api.entries(&packages)?;
         Ok(installed::Snapshot::new(version, &packages, &entries))
     })();
     match fetched {
@@ -349,7 +327,6 @@ fn load_installed(
 }
 
 fn load_entries(
-    pool: &rayon::ThreadPool,
     api: &api::Api,
     root: &Path,
     build: api::Build,
@@ -363,22 +340,20 @@ fn load_entries(
 )> {
     if repair {
         let recorded = updater::recorded_files(root)?;
-        let manifests = pool.install(|| api.grouped_entries(&build.manifests))?;
-        let selection = pool.install(|| {
-            updater::select_repair(
-                root,
-                manifests,
-                categories,
-                args.full,
-                &args.voice,
-                recorded.as_ref(),
-            )
-        })?;
+        let manifests = api.grouped_entries(&build.manifests)?;
+        let selection = updater::select_repair(
+            root,
+            manifests,
+            categories,
+            args.full,
+            &args.voice,
+            recorded.as_ref(),
+        )?;
         Ok((selection.packages, selection.entries, selection.restored))
     } else {
         let packages =
             updater::select_packages(root, build.manifests, categories, args.full, &args.voice)?;
-        let entries = pool.install(|| api.entries(&packages))?;
+        let entries = api.entries(&packages)?;
         Ok((packages, entries, Vec::new()))
     }
 }

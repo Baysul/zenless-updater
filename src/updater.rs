@@ -1,6 +1,7 @@
 use crate::{
     api::Api,
     cancelled,
+    context::{RunContext, parallel, parallel_map},
     files::{
         CHUNK_BUFFER, FileIdentity, STATE, atomic_write, game_path, identity, matches_chunk,
         matches_file, metadata, open_existing, open_stage, safe_path, stage_path, sync_parent,
@@ -11,7 +12,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use indicatif::{ProgressBar, ProgressStyle};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -485,6 +485,7 @@ pub fn scan(
     root: &Path,
     entries: Vec<Entry>,
     installed: Option<&[Asset]>,
+    jobs: usize,
     quiet: bool,
 ) -> Result<Plan> {
     let old_assets: HashMap<_, _> = installed
@@ -494,72 +495,70 @@ pub fn scan(
         .collect();
     let total_bytes = installed_size(&entries)?;
     let bar = progress(entries.len() as u64, "Checking files", quiet);
-    let control = crate::context::RunContext::current().cancel;
+    let control = RunContext::current().cancel;
+    let indices: Vec<usize> = (0..entries.len()).collect();
     let scan = || -> Result<Vec<Option<(FilePlan, Change)>>> {
-        entries
-            .par_iter()
-            .enumerate()
-            .map_init(
-                || vec![0u8; CHUNK_BUFFER],
-                |buffer, (index, entry)| {
-                    cancelled()?;
-                    let asset = &entry.asset;
-                    let path = game_path(root, &asset.name)?;
-                    let change = if matches_file(&path, asset.size, &asset.hash)? {
-                        None
-                    } else {
-                        let existing = open_existing(&path)?;
-                        let stage = open_existing(&stage_path(root, &asset.name, &asset.hash)?)?;
-                        let source_identity = identity(existing.as_ref())?;
-                        let stage_identity = identity(stage.as_ref())?;
-                        let mut old_chunks = HashMap::new();
-                        if let Some(old) = old_assets.get(asset.name.as_str()) {
-                            for chunk in &old.chunks {
-                                old_chunks
-                                    .entry((chunk.hash.to_ascii_lowercase(), chunk.decoded_size))
-                                    .or_insert(chunk.offset);
-                            }
+        parallel_map(
+            jobs,
+            &indices,
+            || vec![0u8; CHUNK_BUFFER],
+            |buffer, &index| {
+                let asset = &entries[index].asset;
+                let path = game_path(root, &asset.name)?;
+                let change = if matches_file(&path, asset.size, &asset.hash)? {
+                    None
+                } else {
+                    let existing = open_existing(&path)?;
+                    let stage = open_existing(&stage_path(root, &asset.name, &asset.hash)?)?;
+                    let source_identity = identity(existing.as_ref())?;
+                    let stage_identity = identity(stage.as_ref())?;
+                    let mut old_chunks = HashMap::new();
+                    if let Some(old) = old_assets.get(asset.name.as_str()) {
+                        for chunk in &old.chunks {
+                            old_chunks
+                                .entry((chunk.hash.to_ascii_lowercase(), chunk.decoded_size))
+                                .or_insert(chunk.offset);
                         }
-                        let mut chunks = Vec::with_capacity(asset.chunks.len());
-                        let mut download_bytes = 0u64;
-                        for chunk in &asset.chunks {
-                            let old_offset = old_chunks
-                                .get(&(chunk.hash.to_ascii_lowercase(), chunk.decoded_size))
-                                .copied();
-                            let source = locate_chunk(
-                                stage.as_ref(),
-                                existing.as_ref(),
-                                chunk,
-                                old_offset,
-                                buffer,
-                            )?;
-                            if matches!(source, ChunkSource::Network) {
-                                download_bytes +=
-                                    u64::try_from(chunk.size).context("Negative chunk size")?;
-                            }
-                            chunks.push(ChunkPlan { source, old_offset });
+                    }
+                    let mut chunks = Vec::with_capacity(asset.chunks.len());
+                    let mut download_bytes = 0u64;
+                    for chunk in &asset.chunks {
+                        let old_offset = old_chunks
+                            .get(&(chunk.hash.to_ascii_lowercase(), chunk.decoded_size))
+                            .copied();
+                        let source = locate_chunk(
+                            stage.as_ref(),
+                            existing.as_ref(),
+                            chunk,
+                            old_offset,
+                            buffer,
+                        )?;
+                        if matches!(source, ChunkSource::Network) {
+                            download_bytes +=
+                                u64::try_from(chunk.size).context("Negative chunk size")?;
                         }
-                        Some((
-                            FilePlan {
-                                entry: index,
-                                chunks,
-                                source_identity,
-                                stage_identity,
-                            },
-                            Change {
-                                path: asset.name.clone(),
-                                missing: existing.is_none(),
-                                size: u64::try_from(asset.size).context("Negative file size")?,
-                                download_bytes,
-                            },
-                        ))
-                    };
-                    bar.inc(1);
-                    control.scanned(u64::try_from(asset.size)?);
-                    Ok(change)
-                },
-            )
-            .collect()
+                        chunks.push(ChunkPlan { source, old_offset });
+                    }
+                    Some((
+                        FilePlan {
+                            entry: index,
+                            chunks,
+                            source_identity,
+                            stage_identity,
+                        },
+                        Change {
+                            path: asset.name.clone(),
+                            missing: existing.is_none(),
+                            size: u64::try_from(asset.size).context("Negative file size")?,
+                            download_bytes,
+                        },
+                    ))
+                };
+                bar.inc(1);
+                control.scanned(u64::try_from(asset.size)?);
+                Ok(change)
+            },
+        )
     };
     let result = control.scanning(total_bytes, scan);
     bar.finish_and_clear();
@@ -703,7 +702,7 @@ fn stage_chunk(
     resources: &Resources,
     buffer: &mut [u8],
 ) -> Result<bool> {
-    crate::context::RunContext::current().cancel.checkpoint()?;
+    RunContext::current().cancel.checkpoint()?;
     let chunk = &file.entry.asset.chunks[index];
     let planned = &file.plan.chunks[index];
     let check_stage = match file.contents {
@@ -777,10 +776,11 @@ fn stage_all(
     api: &Api,
     root: &Path,
     plan: &Plan,
+    jobs: usize,
     quiet: bool,
 ) -> Result<HashMap<usize, FileIdentity>> {
-    let workers = rayon::current_num_threads().max(1);
-    let resources = Resources::new(workers);
+    let resources = Resources::new(jobs);
+    let control = RunContext::current().cancel;
     let bar = progress(plan.stage_bytes, "Staging verified data", quiet);
     bar.set_style(
         ProgressStyle::with_template(
@@ -795,44 +795,42 @@ fn stage_all(
         // serial multi-GiB tail when smaller files finish.
         ordered.sort_by_key(|file| std::cmp::Reverse(plan.entries[file.entry].asset.size));
         // Bound descriptors and admitted files independently of chunk count.
-        // Parallel ranges are lazy: no unbounded per-chunk task queue is built.
-        for batch in ordered.chunks(workers) {
+        // Chunks are handed out one at a time: no unbounded per-chunk queue is built.
+        for batch in ordered.chunks(jobs) {
             cancelled()?;
             let active: Vec<_> = batch
                 .iter()
                 .map(|file| prepare_stage(root, &plan.entries[file.entry], file))
                 .collect::<Result<_>>()?;
-            active
-                .par_iter()
-                .flat_map(|file| {
-                    (0..file.entry.asset.chunks.len())
-                        .into_par_iter()
-                        .map(move |index| (file, index))
-                })
-                .try_for_each_init(
-                    || vec![0u8; CHUNK_BUFFER],
-                    |buffer, (file, index)| {
-                        let fetched = stage_chunk(api, file, index, &resources, buffer)
-                            .with_context(|| {
-                                format!(
-                                    "Staging {} chunk {index} (rerun the command to resume)",
-                                    file.entry.asset.name
-                                )
-                            })?;
-                        let chunk = &file.entry.asset.chunks[index];
-                        crate::context::RunContext::current().cancel.completed(
-                            u64::try_from(chunk.size)?,
-                            matches!(file.plan.chunks[index].source, ChunkSource::Network),
-                            fetched,
-                        );
-                        bar.inc(u64::try_from(chunk.decoded_size)?);
-                        Ok::<_, anyhow::Error>(())
-                    },
-                )?;
-            let finished: Vec<_> = active
-                .par_iter()
-                .map(|file| Ok((file.plan.entry, finish_stage(file, &resources)?)))
-                .collect::<Result<_>>()?;
+            let chunks = active.iter().flat_map(|file| {
+                (0..file.entry.asset.chunks.len()).map(move |index| (file, index))
+            });
+            parallel(jobs, chunks, |queue| {
+                let mut buffer = vec![0u8; CHUNK_BUFFER];
+                while let Some((file, index)) = queue.next() {
+                    let fetched = stage_chunk(api, file, index, &resources, &mut buffer)
+                        .with_context(|| {
+                            format!(
+                                "Staging {} chunk {index} (rerun the command to resume)",
+                                file.entry.asset.name
+                            )
+                        })?;
+                    let chunk = &file.entry.asset.chunks[index];
+                    control.completed(
+                        u64::try_from(chunk.size)?,
+                        matches!(file.plan.chunks[index].source, ChunkSource::Network),
+                        fetched,
+                    );
+                    bar.inc(u64::try_from(chunk.decoded_size)?);
+                }
+                Ok(())
+            })?;
+            let finished = parallel_map(
+                jobs,
+                &active,
+                || (),
+                |(), file| Ok((file.plan.entry, finish_stage(file, &resources)?)),
+            )?;
             verified.extend(finished);
             // All producers and chunk jobs are joined before these files close.
         }
@@ -842,7 +840,14 @@ fn stage_all(
     result
 }
 
-pub fn apply(api: &Api, root: &Path, plan: &Plan, version: &str, quiet: bool) -> Result<()> {
+pub fn apply(
+    api: &Api,
+    root: &Path,
+    plan: &Plan,
+    version: &str,
+    jobs: usize,
+    quiet: bool,
+) -> Result<()> {
     let available = fs2::available_space(root)?;
     // Conservative: a full staged copy of every changed file, plus metadata headroom.
     ensure!(
@@ -850,9 +855,11 @@ pub fn apply(api: &Api, root: &Path, plan: &Plan, version: &str, quiet: bool) ->
         "Insufficient free space: need {} staged bytes plus 64 MiB; have {available}",
         plan.stage_bytes
     );
-    let staged = crate::context::RunContext::current()
+    let staged = RunContext::current()
         .cancel
-        .staging(plan.download_bytes, || stage_all(api, root, plan, quiet))?;
+        .staging(plan.download_bytes, || {
+            stage_all(api, root, plan, jobs, quiet)
+        })?;
     cancelled()?;
     // Detect a release change before committing any of the staged game files.
     ensure!(
@@ -887,17 +894,19 @@ pub fn apply(api: &Api, root: &Path, plan: &Plan, version: &str, quiet: bool) ->
     }
     // Verify the entire selected installation, including previously unchanged files.
     let bar = progress(plan.entries.len() as u64, "Verifying installation", quiet);
-    let control = crate::context::RunContext::current().cancel;
+    let control = RunContext::current().cancel;
     let verify = || -> Result<()> {
-        plan.entries.par_iter().try_for_each(|entry| {
-            let asset = &entry.asset;
-            ensure!(
-                matches_file(&game_path(root, &asset.name)?, asset.size, &asset.hash)?,
-                "Post-update integrity failure: {}",
-                asset.name
-            );
-            bar.inc(1);
-            control.scanned(u64::try_from(asset.size)?);
+        parallel(jobs, plan.entries.iter(), |queue| {
+            while let Some(entry) = queue.next() {
+                let asset = &entry.asset;
+                ensure!(
+                    matches_file(&game_path(root, &asset.name)?, asset.size, &asset.hash)?,
+                    "Post-update integrity failure: {}",
+                    asset.name
+                );
+                bar.inc(1);
+                control.scanned(u64::try_from(asset.size)?);
+            }
             Ok(())
         })
     };

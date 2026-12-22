@@ -204,3 +204,32 @@ fn pause_holds_the_commit_boundary_and_cancel_wakes_workers() {
         assert!(control.download().is_none());
     }
 }
+
+#[test]
+fn a_failure_reaches_the_caller_while_other_workers_are_paused() {
+    use std::{sync::mpsc, thread, time::Duration};
+    let control = Cancellation::default();
+    let task = control.clone();
+    let (tx, rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let result = RunContext::new(task.clone(), false).enter(|| {
+            task.staging(100, || {
+                assert!(task.set_paused(true));
+                context::parallel(3, 0..3, |queue| {
+                    if queue.next() == Some(0) {
+                        thread::sleep(Duration::from_millis(40));
+                        bail!("disk full");
+                    }
+                    task.checkpoint()
+                })
+            })
+        });
+        tx.send(result.unwrap_err().to_string()).unwrap();
+    });
+    // The original error, not one caused by stopping the other workers.
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "disk full"
+    );
+    worker.join().unwrap();
+}
