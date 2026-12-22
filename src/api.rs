@@ -79,7 +79,8 @@ impl Api {
         envelope.data.context("HoYo API response has no data")
     }
 
-    pub fn latest(&self) -> Result<(Branch, Build)> {
+    /// The current Global release branch, without its file manifests.
+    pub fn branch(&self) -> Result<Branch> {
         let branches: Branches = self.json(
             API,
             &[("launcher_id", "VYTpXlbWo8"), ("game_ids[]", "U5hbdsT9W7")],
@@ -94,6 +95,11 @@ impl Api {
             branch.name == "main",
             "Official API returned a non-release branch"
         );
+        Ok(branch)
+    }
+
+    pub fn latest(&self) -> Result<(Branch, Build)> {
+        let branch = self.branch()?;
         let build = self.build_at(&branch, &branch.tag)?;
         Ok((branch, build))
     }

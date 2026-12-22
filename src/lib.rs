@@ -18,7 +18,7 @@ mod transfer;
 mod updater;
 
 use anyhow::{Context, Result, bail, ensure};
-pub use context::{Cancellation, DownloadProgress};
+pub use context::{Cancellation, DownloadProgress, ScanProgress};
 use context::{RunContext, cancelled};
 use serde::Serialize;
 use std::{
@@ -110,6 +110,36 @@ pub struct Report {
     pub staging_bytes: u64,
     pub selected_install_bytes: u64,
     pub changes: Vec<Change>,
+}
+
+/// What is installed, read from local records without hashing files or network access.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Installation {
+    pub version: Option<String>,
+    /// Voice language codes such as `en-us`, in official order.
+    pub voice_packs: Vec<String>,
+}
+
+/// Read the version and voice languages of an installation.
+///
+/// # Errors
+/// Returns an error when the directory is not a Global installation or cannot be read.
+pub fn installation(game_dir: Option<PathBuf>) -> Result<Installation> {
+    let root = game_directory(game_dir)?;
+    let version = inspect_installation(&root, false)?.version;
+    let voice_packs = updater::installed_voices(&root)?;
+    Ok(Installation {
+        version,
+        voice_packs,
+    })
+}
+
+/// Ask the official service which Global version is current. Blocks on one small request.
+///
+/// # Errors
+/// Returns network and response errors.
+pub fn latest_version() -> Result<String> {
+    RunContext::new(Cancellation::default(), false).enter(|| Ok(api::Api::new()?.branch()?.tag))
 }
 
 /// Check or maintain the selected installation. Check, decline and unchanged
@@ -231,6 +261,9 @@ fn perform(
         pool.install(|| {
             updater::apply(&api, &root, &plan, &branch.tag, !options.terminal_progress)
         })?;
+        if !options.voice.is_empty() {
+            updater::record_voices(&root, &options.voice)?;
+        }
         installed::remember(
             &root,
             &installed::Snapshot::new(&branch.tag, &packages, &plan.entries),

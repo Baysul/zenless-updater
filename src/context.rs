@@ -18,9 +18,18 @@ pub struct DownloadProgress {
     pub paused: bool,
 }
 
+/// File bytes compared with the official checksums, while scanning an installation
+/// or verifying it after an update. Advances as each file finishes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub checked: u64,
+    pub total: u64,
+}
+
 #[derive(Default, Debug)]
 struct Control {
     cancelled: AtomicBool,
+    scan: Mutex<Option<ScanProgress>>,
     transfer: Mutex<Option<DownloadProgress>>,
     wake: Condvar,
 }
@@ -47,6 +56,32 @@ impl Cancellation {
     #[must_use]
     pub fn download(&self) -> Option<DownloadProgress> {
         *self.state()
+    }
+
+    fn scan_state(&self) -> MutexGuard<'_, Option<ScanProgress>> {
+        self.0
+            .scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Present only while installed files are being hashed.
+    #[must_use]
+    pub fn scan(&self) -> Option<ScanProgress> {
+        *self.scan_state()
+    }
+
+    pub(crate) fn scanning<T>(&self, total: u64, work: impl FnOnce() -> T) -> T {
+        *self.scan_state() = Some(ScanProgress { checked: 0, total });
+        let result = work();
+        *self.scan_state() = None;
+        result
+    }
+
+    pub(crate) fn scanned(&self, size: u64) {
+        if let Some(scan) = self.scan_state().as_mut() {
+            scan.checked = scan.checked.saturating_add(size);
+        }
     }
 
     /// Stop admitting chunks, or resume. In-flight requests may finish.

@@ -20,12 +20,30 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Language code, audio folder, and the name used by the official launcher.
 const VOICES: [(&str, &str, &str); 4] = [
-    ("zh-cn", "Cn", "chinese"),
-    ("en-us", "En", "english"),
-    ("ja-jp", "Jp", "japanese"),
-    ("ko-kr", "Kr", "korean"),
+    ("zh-cn", "Cn", "Chinese"),
+    ("en-us", "En", "English(US)"),
+    ("ja-jp", "Jp", "Japanese"),
+    ("ko-kr", "Kr", "Korean"),
 ];
+/// Installed voice languages, one per line. The official launcher reads the first file
+/// (`audio_pkg_scan_dir` in its game configuration) and the game keeps both.
+const VOICE_LIST: &str = "ZenlessZoneZero_Data/Persistent/audio_lang_launcher";
+const GAME_VOICE_LIST: &str = "ZenlessZoneZero_Data/Persistent/audio_lang";
+
+/// The language a category belongs to, with the resource group it voices, if any:
+/// `ja-jp` is the main Japanese pack and `ja-jp-10103` voices group `10103`.
+fn voice_category(field: &str) -> Option<(&'static str, Option<&str>)> {
+    VOICES.iter().find_map(|(language, _, _)| {
+        let rest = field.strip_prefix(language)?;
+        if rest.is_empty() {
+            Some((*language, None))
+        } else {
+            Some((*language, Some(rest.strip_prefix('-')?)))
+        }
+    })
+}
 
 #[derive(Deserialize)]
 struct LocalCategory {
@@ -64,12 +82,20 @@ pub fn select_packages(
     }
     let mut wanted_voices: HashSet<String> = voices.iter().cloned().collect();
     if voices.is_empty() {
-        for (language, code, _) in VOICES {
-            if audio_files_present(root, code)? {
-                wanted_voices.insert(language.to_owned());
-            }
-        }
+        wanted_voices.extend(installed_voices(root)?);
     }
+    // A newly added language has no files yet, so voice the groups that are installed.
+    let voiced_groups: HashSet<String> = if voices.is_empty() {
+        HashSet::new()
+    } else {
+        selected
+            .iter()
+            .map(|field| match voice_category(field) {
+                Some((_, Some(group))) => group.to_owned(),
+                _ => field.clone(),
+            })
+            .collect()
+    };
     let available: HashSet<_> = packages.iter().map(|p| p.matching_field.as_str()).collect();
     for voice in &wanted_voices {
         ensure!(
@@ -87,13 +113,71 @@ pub fn select_packages(
     Ok(packages
         .into_iter()
         .filter(|p| {
-            if VOICES.iter().any(|(v, _, _)| *v == p.matching_field) {
-                wanted_voices.contains(&p.matching_field)
-            } else {
-                full || selected.contains(&p.matching_field)
+            let field = &p.matching_field;
+            match voice_category(field) {
+                Some((language, None)) => wanted_voices.contains(language),
+                // The official service marks some of every language's groups as base.
+                Some((language, Some(group))) => {
+                    wanted_voices.contains(language)
+                        && (full || selected.contains(field) || voiced_groups.contains(group))
+                }
+                None => full || selected.contains(field),
             }
         })
         .collect())
+}
+
+fn read_voice_list(root: &Path, name: &str) -> Result<Vec<String>> {
+    Ok(crate::read_text(&game_path(root, name)?)?
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect())
+}
+
+/// Languages the official record lists, or whose main pack has files on disk.
+pub fn installed_voices(root: &Path) -> Result<Vec<String>> {
+    let listed = read_voice_list(root, VOICE_LIST)?;
+    let mut installed = Vec::new();
+    for (language, code, name) in VOICES {
+        if listed.iter().any(|line| line.eq_ignore_ascii_case(name))
+            || audio_files_present(root, code)?
+        {
+            installed.push(language.to_owned());
+        }
+    }
+    Ok(installed)
+}
+
+/// Tell the game and the official launcher about installed languages. Only adds entries.
+pub fn record_voices(root: &Path, voices: &[String]) -> Result<()> {
+    for (list, short) in [(VOICE_LIST, false), (GAME_VOICE_LIST, true)] {
+        let mut lines = read_voice_list(root, list)?;
+        let before = lines.len();
+        for (language, code, name) in VOICES {
+            let entry = if short { code } else { name };
+            if voices.iter().any(|voice| voice == language)
+                && !lines.iter().any(|line| line.eq_ignore_ascii_case(entry))
+            {
+                lines.push(entry.to_owned());
+            }
+        }
+        if lines.len() > before {
+            let path = game_path(root, list)?;
+            fs::create_dir_all(path.parent().context("No voice list directory")?)?;
+            atomic_write(root, list, (lines.join("\r\n") + "\r\n").as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// Numbered files such as `10100.pck` voice one resource group. Older runs installed some
+/// for every language, so only the main pack's files show that a language is installed.
+fn is_main_voice_file(name: &str) -> bool {
+    !name
+        .strip_suffix(".pck")
+        .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn audio_files_present(root: &Path, code: &str) -> Result<bool> {
@@ -107,7 +191,10 @@ fn audio_files_present(root: &Path, code: &str) -> Result<bool> {
                     !item.file_type()?.is_symlink(),
                     "Refusing voice-pack symlink"
                 );
-                if item.file_type()?.is_file() && item.metadata()?.len() > 60 {
+                if is_main_voice_file(&item.file_name().to_string_lossy())
+                    && item.file_type()?.is_file()
+                    && item.metadata()?.len() > 60
+                {
                     return Ok(true);
                 }
             }
@@ -167,7 +254,8 @@ pub fn recorded_files(root: &Path) -> Result<Option<HashSet<String>>> {
     Ok(Some(names))
 }
 
-fn installed_voices(root: &Path, recorded: Option<&HashSet<String>>) -> Result<HashSet<String>> {
+/// Repair also trusts leftover version records, so a wholly deleted language comes back.
+fn repairable_voices(root: &Path, recorded: Option<&HashSet<String>>) -> Result<HashSet<String>> {
     let mut records = Vec::new();
     for item in fs::read_dir(root)? {
         let name = item?.file_name().to_string_lossy().to_ascii_lowercase();
@@ -175,13 +263,16 @@ fn installed_voices(root: &Path, recorded: Option<&HashSet<String>>) -> Result<H
             records.push(name);
         }
     }
-    let mut wanted = HashSet::new();
-    for (language, code, word) in VOICES {
-        if audio_files_present(root, code)?
-            || records.iter().any(|name| name.contains(word))
+    let mut wanted: HashSet<String> = installed_voices(root)?.into_iter().collect();
+    for (language, code, name) in VOICES {
+        let word = name.to_ascii_lowercase();
+        if records.iter().any(|record| record.contains(&word))
             || recorded.is_some_and(|names| {
                 let marker = format!("Audio/Windows/Full/{code}/");
-                names.iter().any(|name| name.contains(&marker))
+                names.iter().any(|name| {
+                    name.split_once(&marker)
+                        .is_some_and(|(_, file)| is_main_voice_file(file))
+                })
             })
         {
             wanted.insert(language.to_owned());
@@ -240,7 +331,7 @@ pub fn select_repair(
         );
     }
     let wanted = if voices.is_empty() {
-        installed_voices(root, recorded)?
+        repairable_voices(root, recorded)?
     } else {
         voices.iter().cloned().collect()
     };
@@ -264,16 +355,19 @@ pub fn select_repair(
         if !allowed.contains(field.as_str()) {
             continue;
         }
-        let is_voice = VOICES.iter().any(|(voice, _, _)| *voice == field);
         let evidence = if field == "game" {
             Evidence::Present
         } else {
             group_evidence(root, &entries, recorded)?
         };
-        let required = if is_voice {
-            wanted.contains(&field)
-        } else {
-            full || field == "game" || base.contains(field.as_str()) || evidence != Evidence::Absent
+        let installable = full
+            || field == "game"
+            || base.contains(field.as_str())
+            || evidence != Evidence::Absent;
+        let required = match voice_category(&field) {
+            Some((language, None)) => wanted.contains(language),
+            Some((language, Some(_))) => wanted.contains(language) && installable,
+            None => installable,
         };
         if !required {
             continue;
@@ -379,6 +473,14 @@ fn locate_chunk(
     }
 }
 
+fn installed_size(entries: &[Entry]) -> Result<u64> {
+    entries.iter().try_fold(0u64, |total, entry| {
+        total
+            .checked_add(u64::try_from(entry.asset.size).context("Negative file size")?)
+            .context("Selected installation size overflow")
+    })
+}
+
 pub fn scan(
     root: &Path,
     entries: Vec<Entry>,
@@ -390,70 +492,76 @@ pub fn scan(
         .iter()
         .map(|asset| (asset.name.as_str(), asset))
         .collect();
+    let total_bytes = installed_size(&entries)?;
     let bar = progress(entries.len() as u64, "Checking files", quiet);
-    let result: Result<Vec<Option<(FilePlan, Change)>>> = entries
-        .par_iter()
-        .enumerate()
-        .map_init(
-            || vec![0u8; CHUNK_BUFFER],
-            |buffer, (index, entry)| {
-                cancelled()?;
-                let asset = &entry.asset;
-                let path = game_path(root, &asset.name)?;
-                let change = if matches_file(&path, asset.size, &asset.hash)? {
-                    None
-                } else {
-                    let existing = open_existing(&path)?;
-                    let stage = open_existing(&stage_path(root, &asset.name, &asset.hash)?)?;
-                    let source_identity = identity(existing.as_ref())?;
-                    let stage_identity = identity(stage.as_ref())?;
-                    let mut old_chunks = HashMap::new();
-                    if let Some(old) = old_assets.get(asset.name.as_str()) {
-                        for chunk in &old.chunks {
-                            old_chunks
-                                .entry((chunk.hash.to_ascii_lowercase(), chunk.decoded_size))
-                                .or_insert(chunk.offset);
+    let control = crate::context::RunContext::current().cancel;
+    let scan = || -> Result<Vec<Option<(FilePlan, Change)>>> {
+        entries
+            .par_iter()
+            .enumerate()
+            .map_init(
+                || vec![0u8; CHUNK_BUFFER],
+                |buffer, (index, entry)| {
+                    cancelled()?;
+                    let asset = &entry.asset;
+                    let path = game_path(root, &asset.name)?;
+                    let change = if matches_file(&path, asset.size, &asset.hash)? {
+                        None
+                    } else {
+                        let existing = open_existing(&path)?;
+                        let stage = open_existing(&stage_path(root, &asset.name, &asset.hash)?)?;
+                        let source_identity = identity(existing.as_ref())?;
+                        let stage_identity = identity(stage.as_ref())?;
+                        let mut old_chunks = HashMap::new();
+                        if let Some(old) = old_assets.get(asset.name.as_str()) {
+                            for chunk in &old.chunks {
+                                old_chunks
+                                    .entry((chunk.hash.to_ascii_lowercase(), chunk.decoded_size))
+                                    .or_insert(chunk.offset);
+                            }
                         }
-                    }
-                    let mut chunks = Vec::with_capacity(asset.chunks.len());
-                    let mut download_bytes = 0u64;
-                    for chunk in &asset.chunks {
-                        let old_offset = old_chunks
-                            .get(&(chunk.hash.to_ascii_lowercase(), chunk.decoded_size))
-                            .copied();
-                        let source = locate_chunk(
-                            stage.as_ref(),
-                            existing.as_ref(),
-                            chunk,
-                            old_offset,
-                            buffer,
-                        )?;
-                        if matches!(source, ChunkSource::Network) {
-                            download_bytes +=
-                                u64::try_from(chunk.size).context("Negative chunk size")?;
+                        let mut chunks = Vec::with_capacity(asset.chunks.len());
+                        let mut download_bytes = 0u64;
+                        for chunk in &asset.chunks {
+                            let old_offset = old_chunks
+                                .get(&(chunk.hash.to_ascii_lowercase(), chunk.decoded_size))
+                                .copied();
+                            let source = locate_chunk(
+                                stage.as_ref(),
+                                existing.as_ref(),
+                                chunk,
+                                old_offset,
+                                buffer,
+                            )?;
+                            if matches!(source, ChunkSource::Network) {
+                                download_bytes +=
+                                    u64::try_from(chunk.size).context("Negative chunk size")?;
+                            }
+                            chunks.push(ChunkPlan { source, old_offset });
                         }
-                        chunks.push(ChunkPlan { source, old_offset });
-                    }
-                    Some((
-                        FilePlan {
-                            entry: index,
-                            chunks,
-                            source_identity,
-                            stage_identity,
-                        },
-                        Change {
-                            path: asset.name.clone(),
-                            missing: existing.is_none(),
-                            size: u64::try_from(asset.size).context("Negative file size")?,
-                            download_bytes,
-                        },
-                    ))
-                };
-                bar.inc(1);
-                Ok(change)
-            },
-        )
-        .collect();
+                        Some((
+                            FilePlan {
+                                entry: index,
+                                chunks,
+                                source_identity,
+                                stage_identity,
+                            },
+                            Change {
+                                path: asset.name.clone(),
+                                missing: existing.is_none(),
+                                size: u64::try_from(asset.size).context("Negative file size")?,
+                                download_bytes,
+                            },
+                        ))
+                    };
+                    bar.inc(1);
+                    control.scanned(u64::try_from(asset.size)?);
+                    Ok(change)
+                },
+            )
+            .collect()
+    };
+    let result = control.scanning(total_bytes, scan);
     bar.finish_and_clear();
     let mut changes = Vec::new();
     let mut files = Vec::new();
@@ -464,11 +572,7 @@ pub fn scan(
     Ok(Plan {
         download_bytes: changes.iter().map(|c| c.download_bytes).sum(),
         stage_bytes: changes.iter().map(|c| c.size).sum(),
-        total_bytes: entries.iter().try_fold(0u64, |total, entry| {
-            total
-                .checked_add(u64::try_from(entry.asset.size).context("Negative file size")?)
-                .context("Selected installation size overflow")
-        })?,
+        total_bytes,
         entries,
         changed: files,
         changes,
@@ -783,10 +887,9 @@ pub fn apply(api: &Api, root: &Path, plan: &Plan, version: &str, quiet: bool) ->
     }
     // Verify the entire selected installation, including previously unchanged files.
     let bar = progress(plan.entries.len() as u64, "Verifying installation", quiet);
-    let verified: Result<Vec<()>> = plan
-        .entries
-        .par_iter()
-        .map(|entry| {
+    let control = crate::context::RunContext::current().cancel;
+    let verify = || -> Result<()> {
+        plan.entries.par_iter().try_for_each(|entry| {
             let asset = &entry.asset;
             ensure!(
                 matches_file(&game_path(root, &asset.name)?, asset.size, &asset.hash)?,
@@ -794,9 +897,11 @@ pub fn apply(api: &Api, root: &Path, plan: &Plan, version: &str, quiet: bool) ->
                 asset.name
             );
             bar.inc(1);
+            control.scanned(u64::try_from(asset.size)?);
             Ok(())
         })
-        .collect();
+    };
+    let verified = control.scanning(plan.total_bytes, verify);
     bar.finish_and_clear();
     verified?;
     cancelled()?;

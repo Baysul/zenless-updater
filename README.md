@@ -51,7 +51,7 @@ To restore missing files, resource groups, or damaged launcher metadata, use `re
 
 ### Add a voice language
 
-The updater keeps the voice languages you already have installed. To add another one, list every language you want to keep with `--voice`, separated by commas. A language you leave out won't be updated that run. For example, to keep English and add Japanese:
+The updater keeps the voice languages you already have installed, as listed by the game or shown by a language's main voice files. To add another one, list every language you want to keep with `--voice`, separated by commas. A language you leave out won't be updated that run. For example, to keep English and add Japanese:
 
 ```sh
 ./target/release/zenless-updater --voice en-us,ja-jp update
@@ -85,6 +85,6 @@ For all available options:
 
 ## Use from Rust
 
-The package also exports a blocking `zenless_updater` library. In a GUI, call `run` on a worker thread. Pass it options, a `Cancellation` handle, a progress callback, and a confirmation callback. `Options::new(Mode::Check, game_dir)` uses the CLI defaults with terminal output disabled. Progress reports the current phase (fetching, checking, or applying). A clone of the handle can cancel that invocation. An HTTP request already in progress may take until its timeout to finish.
+The package also exports a blocking `zenless_updater` library. In a GUI, call `run` on a worker thread. Pass it options, a `Cancellation` handle, a progress callback, and a confirmation callback. `Options::new(Mode::Check, game_dir)` uses the CLI defaults with terminal output disabled. Progress reports the current phase (fetching, checking, or applying). While files are hashed, `scan()` on a clone of the handle returns the bytes checked so far and the total. `installation` reads the installed version and voice languages from local records, and `latest_version` asks which version is current, both without checking files. A clone of the handle can cancel that invocation. An HTTP request already in progress may take until its timeout to finish.
 
 Check never prompts. When Update or Repair finds work to do, the confirmation callback receives a `&Report` before any changes are applied. Return `Ok(false)` to decline, including when a user dismisses a prompt or the UI disconnects. A check, decline, or no-op leaves game files and updater state untouched. The library uses the same official endpoints, integrity checks, lock, and game-closed guard as the CLI.
