@@ -15,6 +15,7 @@ mod install;
 mod installed;
 mod manifest;
 mod md5x16;
+mod terminal;
 #[cfg(test)]
 mod tests;
 mod transfer;

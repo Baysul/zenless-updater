@@ -10,6 +10,7 @@ use crate::{
     install,
     installed::Layout,
     manifest::{Asset, Category, Entry, Package, validate_entries},
+    terminal::bar_target,
     transfer::{self, Buffers, Resources},
     workers::Workers,
 };
@@ -478,7 +479,7 @@ pub fn progress(total: u64, message: &str, quiet: bool) -> ProgressBar {
     let bar = if quiet {
         ProgressBar::hidden()
     } else {
-        ProgressBar::new(total)
+        ProgressBar::with_draw_target(Some(total), bar_target())
     };
     bar.set_style(
         ProgressStyle::with_template("{msg} [{wide_bar:.cyan/blue}] {pos}/{len} {elapsed_precise}")

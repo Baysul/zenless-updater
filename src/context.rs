@@ -346,6 +346,6 @@ pub(crate) fn cancelled() -> Result<()> {
 
 pub(crate) fn terminal_notice(message: std::fmt::Arguments<'_>) {
     if ACTIVE.with_borrow(|run| run.as_ref().is_some_and(|run| run.terminal)) {
-        eprintln!("{message}");
+        crate::terminal::message(message);
     }
 }
