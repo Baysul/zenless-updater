@@ -5,6 +5,7 @@
 //! just before the first game file is put in place, so that an install interrupted from
 //! then on can continue. `config.ini` is written last and ends the install.
 use crate::{
+    InstallTarget,
     files::{
         self, STATE, atomic_write, create_temporary, game_path, safe_path, stage_path, sync_parent,
     },
@@ -59,6 +60,18 @@ pub fn resolve(directory: &Path) -> Result<PathBuf> {
 pub fn unfinished(root: &Path) -> Result<bool> {
     Ok(files::metadata(&marker(root)?)?.is_some()
         && files::metadata(&game_path(root, "config.ini")?)?.is_none())
+}
+
+/// What installing into `root` would start from.
+pub fn target(root: &Path) -> Result<InstallTarget> {
+    ensure_unused(root)?;
+    // Created once a plan is confirmed, and the only thing an accepted folder can hold
+    // before files are put in place.
+    Ok(if root.join(STATE).is_dir() {
+        InstallTarget::Unfinished
+    } else {
+        InstallTarget::New
+    })
 }
 
 /// Create the approved folder, unless something has taken its place since planning.
@@ -254,10 +267,10 @@ mod tests {
     fn only_unused_folders_and_unfinished_installs_are_accepted() {
         let folder = Folder::new("accept");
         let root = &folder.0;
-        ensure_unused(root).unwrap();
+        assert_eq!(target(root).unwrap(), InstallTarget::New);
         // All that an install leaves behind while it is still downloading.
         fs::create_dir_all(root.join(STATE).join("staging")).unwrap();
-        ensure_unused(root).unwrap();
+        assert_eq!(target(root).unwrap(), InstallTarget::Unfinished);
         fs::write(root.join("notes.txt"), "mine").unwrap();
         assert!(refusal(root).contains("such as notes.txt"));
         fs::write(root.join("version_info"), "OSPRODWin1.0.0").unwrap();
@@ -265,7 +278,7 @@ mod tests {
         // Interrupted while files were being moved into place.
         begin(root).unwrap();
         assert!(unfinished(root).unwrap());
-        ensure_unused(root).unwrap();
+        assert_eq!(target(root).unwrap(), InstallTarget::Unfinished);
         // Interrupted after the last step but before the marker was removed.
         fs::write(root.join("config.ini"), "[General]").unwrap();
         assert!(!unfinished(root).unwrap());

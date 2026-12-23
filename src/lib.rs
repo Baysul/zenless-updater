@@ -148,6 +148,23 @@ pub fn installation(game_dir: Option<PathBuf>) -> Result<Installation> {
     })
 }
 
+/// A folder that the game can be installed into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallTarget {
+    /// The folder is empty or does not exist yet.
+    New,
+    /// An earlier install did not finish. Installing again reuses what it downloaded.
+    Unfinished,
+}
+
+/// Find out whether [`Mode::Install`] accepts a folder, without network access or changes.
+///
+/// # Errors
+/// Returns an error when the directory holds the game or other files, or cannot be read.
+pub fn install_target(game_dir: Option<PathBuf>) -> Result<InstallTarget> {
+    install::target(&install::resolve(&game_directory(game_dir)?)?)
+}
+
 /// Ask the official service which Global version is current. Blocks on one small request.
 ///
 /// # Errors
